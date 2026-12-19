@@ -1,7 +1,12 @@
-"""Order planning and pre-trade checks (no broker, no LLM)."""
+"""Order planning, pre-trade checks and brokers (no real broker is ever called)."""
+import dataclasses
+
+import httpx
 import pytest
 
-from trading import (Account, CustomerTradingProfile, Position, TradingConfig, plan_order,
+import trading
+from trading import (Account, AlpacaBroker, BrokerError, CustomerTradingProfile, FakeBroker,
+                     LiveTradingNotAllowed, Position, TradingConfig, make_broker, plan_order,
                      pre_trade_checks)
 
 CONFIG = TradingConfig(enabled=True, mode="paper")
@@ -102,3 +107,82 @@ def test_customers_cannot_loosen_system_limits():
 def test_live_mode_always_requires_order_approval():
     assert TradingConfig(mode="live", require_order_approval=False).approval_required is True
     assert TradingConfig(mode="paper", require_order_approval=False).approval_required is False
+
+
+
+# --- Brokers (step 3) ---------------------------------------------------------------
+
+def test_fake_broker_fills_a_crossing_limit_order_and_rejects_a_repeated_id():
+    broker = FakeBroker(prices={"AAPL": 100.0}, cash=1000)
+    order = broker.place_limit_order("AAPL", 2, "buy", 100.5, "id-1")
+    assert order["status"] == "filled" and broker.positions["AAPL"] == 2
+    assert broker.get_account().cash == 800
+    with pytest.raises(BrokerError):
+        broker.place_limit_order("AAPL", 1, "buy", 100.5, "id-1")
+
+
+def test_fake_broker_leaves_an_order_open_if_the_price_is_not_reached():
+    broker = FakeBroker(prices={"AAPL": 100.0})
+    order = broker.place_limit_order("AAPL", 1, "buy", 99.0, "id-2")   # wants to pay less than market
+    assert order["status"] == "accepted"
+    broker.cancel_order(order["id"])
+    assert broker.get_order(order["id"])["status"] == "canceled"
+
+
+def test_alpaca_broker_sends_a_limit_order_in_the_right_format():
+    """Uses httpx's MockTransport, so no request leaves the computer."""
+    sent = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent["path"], sent["body"] = request.url.path, request.read().decode()
+        sent["key"] = request.headers["APCA-API-KEY-ID"]
+        return httpx.Response(200, json={"id": "abc", "status": "accepted"})
+
+    client = httpx.Client(base_url=trading.PAPER_URL, transport=httpx.MockTransport(handler),
+                          headers={"APCA-API-KEY-ID": "k", "APCA-API-SECRET-KEY": "s"})
+    broker = AlpacaBroker("k", "s", mode="paper", client=client, data_client=client)
+    result = broker.place_limit_order("AAPL", 4, "buy", 100.5, "ia-123")
+    assert result["status"] == "accepted" and sent["path"] == "/v2/orders" and sent["key"] == "k"
+    for expected in ('"type":"limit"', '"limit_price":"100.50"', '"qty":"4"', '"client_order_id":"ia-123"'):
+        assert expected in sent["body"].replace(" ", "")
+
+
+def test_alpaca_errors_become_broker_errors():
+    client = httpx.Client(base_url=trading.PAPER_URL,
+                          transport=httpx.MockTransport(lambda r: httpx.Response(403, text="forbidden")))
+    with pytest.raises(BrokerError, match="403"):
+        AlpacaBroker("k", "s", client=client, data_client=client).get_account()
+
+
+def _keys(monkeypatch, **values):
+    """Settings is frozen, so swap in a copy with the keys we want."""
+    names = ("alpaca_paper_key_id", "alpaca_paper_secret", "alpaca_live_key_id", "alpaca_live_secret")
+    patched = dataclasses.replace(trading.settings, **{n: values.get(n, "") for n in names})
+    monkeypatch.setattr(trading, "settings", patched)
+
+
+def test_paper_mode_needs_paper_keys(monkeypatch):
+    _keys(monkeypatch)
+    with pytest.raises(BrokerError, match="ALPACA_PAPER_KEY_ID"):
+        make_broker(TradingConfig(enabled=True, mode="paper"))
+
+
+def test_live_mode_refuses_without_confirmation_and_live_keys(monkeypatch):
+    _keys(monkeypatch)
+    with pytest.raises(LiveTradingNotAllowed) as err:
+        make_broker(TradingConfig(enabled=True, mode="live"))
+    assert "LIVE_TRADING_CONFIRMED" in str(err.value) and "ALPACA_LIVE_KEY_ID" in str(err.value)
+
+
+def test_live_mode_refuses_to_reuse_paper_keys(monkeypatch):
+    _keys(monkeypatch, alpaca_paper_key_id="same", alpaca_paper_secret="p",
+          alpaca_live_key_id="same", alpaca_live_secret="l")
+    with pytest.raises(LiveTradingNotAllowed, match="different keys"):
+        make_broker(TradingConfig(enabled=True, mode="live", live_confirmed=True))
+
+
+def test_live_mode_starts_only_when_every_safeguard_is_set(monkeypatch):
+    _keys(monkeypatch, alpaca_paper_key_id="paper", alpaca_paper_secret="p",
+          alpaca_live_key_id="live", alpaca_live_secret="l")
+    broker = make_broker(TradingConfig(enabled=True, mode="live", live_confirmed=True))
+    assert broker.mode == "live"                          # built, but nothing has been sent anywhere

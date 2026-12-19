@@ -59,6 +59,21 @@ class Settings:
     # Skill versions: pin a version to roll back a bad release, e.g. "writer=1.0.0"
     skill_versions: dict = field(default_factory=lambda: _pins("SKILL_VERSIONS"))
 
+    # Order placement (see trading.py). Off by default; paper (simulated money) unless
+    # live is requested AND confirmed with separate live keys.
+    trading_enabled: bool = _bool("TRADING_ENABLED", False)
+    trading_mode: str = os.getenv("TRADING_MODE", "paper").strip().lower()
+    live_trading_confirmed: bool = _bool("LIVE_TRADING_CONFIRMED", False)
+    trading_kill_switch: bool = _bool("TRADING_KILL_SWITCH", False)
+    require_order_approval: bool = _bool("REQUIRE_ORDER_APPROVAL", True)  # always on in live mode
+    max_order_usd: float = float(os.getenv("MAX_ORDER_USD", "1000"))       # system ceilings;
+    max_position_pct: float = float(os.getenv("MAX_POSITION_PCT", "0.20")) # customers can only
+    max_daily_usd: float = float(os.getenv("MAX_DAILY_USD", "5000"))       # choose lower limits
+    alpaca_paper_key_id: str = os.getenv("ALPACA_PAPER_KEY_ID", "")
+    alpaca_paper_secret: str = os.getenv("ALPACA_PAPER_SECRET", "")
+    alpaca_live_key_id: str = os.getenv("ALPACA_LIVE_KEY_ID", "")
+    alpaca_live_secret: str = os.getenv("ALPACA_LIVE_SECRET", "")
+
     # Cost estimates in USD per 1M tokens (input, output).
     # These are placeholders: check your provider's current pricing and update them.
     prices: dict = field(default_factory=lambda: {

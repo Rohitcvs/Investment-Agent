@@ -4,12 +4,39 @@ Order placement for customers.
 The agents only write the Buy/Hold/Sell recommendation. Plain code (not an LLM)
 turns it into an order, checks it against the customer's limits, and only places
 it after the customer approves.
+
+Brokers sit behind one small interface:
+- FakeBroker:    in memory, used by tests and CI, so no test can ever reach a real broker.
+- AlpacaBroker:  Alpaca's REST API, in "paper" mode (simulated money, the default)
+                 or "live" mode (real money, off unless every live safeguard is set).
+
+Note: placing real-money orders for other people is regulated (broker-dealer or
+investment adviser rules). A production version would connect each customer's own
+account through a registered broker's API (for example Alpaca's Broker API) with
+OAuth, rather than sharing one account. Paper mode has none of these concerns.
 """
 from __future__ import annotations
 
 import math
 import uuid
 from dataclasses import asdict, dataclass, field
+from typing import Protocol
+
+import httpx
+
+from settings import settings
+
+PAPER_URL = "https://paper-api.alpaca.markets"
+LIVE_URL = "https://api.alpaca.markets"
+DATA_URL = "https://data.alpaca.markets"
+
+
+class LiveTradingNotAllowed(RuntimeError):
+    """Raised when live mode is requested without every safeguard in place."""
+
+
+class BrokerError(RuntimeError):
+    """The broker refused or failed a request."""
 
 
 @dataclass
@@ -79,6 +106,19 @@ class TradingConfig:
     max_order_usd: float = 1000.0         # system ceilings: customers can only go lower
     max_position_pct: float = 0.20
     max_daily_usd: float = 5000.0
+
+    @classmethod
+    def from_settings(cls) -> "TradingConfig":
+        return cls(
+            enabled=settings.trading_enabled,
+            mode=settings.trading_mode,
+            live_confirmed=settings.live_trading_confirmed,
+            kill_switch=settings.trading_kill_switch,
+            require_order_approval=settings.require_order_approval,
+            max_order_usd=settings.max_order_usd,
+            max_position_pct=settings.max_position_pct,
+            max_daily_usd=settings.max_daily_usd,
+        )
 
     @property
     def approval_required(self) -> bool:
@@ -161,3 +201,143 @@ def pre_trade_checks(proposal: OrderProposal, account: Account, positions: list[
     if proposal.side == "sell" and (not held or proposal.qty > held.qty):
         issues.append("Can't sell more shares than the customer holds.")
     return issues
+
+
+# --- Brokers ------------------------------------------------------------------
+
+class Broker(Protocol):
+    """What the rest of the code needs from any broker. FakeBroker and AlpacaBroker both provide it."""
+    mode: str
+
+    def latest_price(self, symbol: str) -> float: ...
+    def get_account(self) -> Account: ...
+    def get_positions(self) -> list[Position]: ...
+    def is_market_open(self) -> bool: ...
+    def place_limit_order(self, symbol: str, qty: int, side: str, limit_price: float,
+                          client_order_id: str) -> dict: ...
+    def get_order(self, broker_order_id: str) -> dict: ...
+    def cancel_order(self, broker_order_id: str) -> None: ...
+
+
+class FakeBroker:
+    """An in-memory broker for tests and demos. Limit orders fill at once if the price allows."""
+
+    def __init__(self, prices: dict[str, float] | None = None, cash: float = 10_000.0,
+                 positions: dict[str, float] | None = None, market_open: bool = True,
+                 mode: str = "fake", fill_immediately: bool = True):
+        self.mode = mode
+        self.prices = {k.upper(): v for k, v in (prices or {}).items()}
+        self.cash = cash
+        self.positions = {k.upper(): v for k, v in (positions or {}).items()}  # symbol -> qty
+        self.market_open = market_open
+        self.fill_immediately = fill_immediately
+        self.orders: dict[str, dict] = {}
+        self.calls: list[str] = []          # what was called, so tests can check nothing was placed
+
+    def latest_price(self, symbol: str) -> float:
+        if symbol.upper() not in self.prices:
+            raise BrokerError(f"No price for {symbol}.")
+        return self.prices[symbol.upper()]
+
+    def get_account(self) -> Account:
+        holdings = sum(q * self.prices.get(s, 0) for s, q in self.positions.items())
+        return Account(cash=self.cash, equity=self.cash + holdings)
+
+    def get_positions(self) -> list[Position]:
+        return [Position(s, q, q * self.prices.get(s, 0)) for s, q in self.positions.items() if q]
+
+    def is_market_open(self) -> bool:
+        return self.market_open
+
+    def place_limit_order(self, symbol, qty, side, limit_price, client_order_id) -> dict:
+        self.calls.append("place_limit_order")
+        if any(o["client_order_id"] == client_order_id for o in self.orders.values()):
+            raise BrokerError("client_order_id must be unique")   # same rule as real brokers
+        order_id = uuid.uuid4().hex[:12]
+        order = {"id": order_id, "client_order_id": client_order_id, "symbol": symbol.upper(),
+                 "qty": qty, "side": side, "limit_price": limit_price, "status": "accepted",
+                 "filled_qty": 0, "filled_avg_price": None}
+        price = self.prices.get(symbol.upper())
+        crosses = price is not None and (price <= limit_price if side == "buy" else price >= limit_price)
+        if self.fill_immediately and crosses:
+            order.update(status="filled", filled_qty=qty, filled_avg_price=price)
+            sign = 1 if side == "buy" else -1
+            self.cash -= sign * qty * price
+            self.positions[symbol.upper()] = self.positions.get(symbol.upper(), 0) + sign * qty
+        self.orders[order_id] = order
+        return dict(order)
+
+    def get_order(self, broker_order_id: str) -> dict:
+        return dict(self.orders[broker_order_id])
+
+    def cancel_order(self, broker_order_id: str) -> None:
+        order = self.orders[broker_order_id]
+        if order["status"] != "filled":
+            order["status"] = "canceled"
+
+
+class AlpacaBroker:
+    """Alpaca's Trading API. The same code serves paper and live; only the URL and keys differ."""
+
+    def __init__(self, key_id: str, secret_key: str, mode: str = "paper",
+                 client: httpx.Client | None = None, data_client: httpx.Client | None = None):
+        if mode not in ("paper", "live"):
+            raise ValueError("mode must be 'paper' or 'live'")
+        self.mode = mode
+        headers = {"APCA-API-KEY-ID": key_id, "APCA-API-SECRET-KEY": secret_key}
+        self._trading = client or httpx.Client(base_url=PAPER_URL if mode == "paper" else LIVE_URL,
+                                               headers=headers, timeout=10)
+        self._data = data_client or httpx.Client(base_url=DATA_URL, headers=headers, timeout=10)
+
+    @staticmethod
+    def _check(response: httpx.Response) -> dict | list:
+        if response.status_code >= 400:
+            raise BrokerError(f"Alpaca returned {response.status_code}: {response.text[:300]}")
+        return response.json() if response.content else {}
+
+    def latest_price(self, symbol: str) -> float:
+        data = self._check(self._data.get(f"/v2/stocks/{symbol}/trades/latest"))
+        return float(data["trade"]["p"])
+
+    def get_account(self) -> Account:
+        data = self._check(self._trading.get("/v2/account"))
+        return Account(cash=float(data["cash"]), equity=float(data["equity"]))
+
+    def get_positions(self) -> list[Position]:
+        data = self._check(self._trading.get("/v2/positions"))
+        return [Position(p["symbol"], float(p["qty"]), float(p["market_value"])) for p in data]
+
+    def is_market_open(self) -> bool:
+        return bool(self._check(self._trading.get("/v2/clock"))["is_open"])
+
+    def place_limit_order(self, symbol, qty, side, limit_price, client_order_id) -> dict:
+        body = {"symbol": symbol, "qty": str(qty), "side": side, "type": "limit",
+                "time_in_force": "day", "limit_price": f"{limit_price:.2f}",
+                "client_order_id": client_order_id}
+        return self._check(self._trading.post("/v2/orders", json=body))
+
+    def get_order(self, broker_order_id: str) -> dict:
+        return self._check(self._trading.get(f"/v2/orders/{broker_order_id}"))
+
+    def cancel_order(self, broker_order_id: str) -> None:
+        self._check(self._trading.delete(f"/v2/orders/{broker_order_id}"))
+
+
+def make_broker(config: TradingConfig) -> Broker:
+    """Build the broker for the configured mode. Live mode refuses to start unless every safeguard is set."""
+    if config.mode == "paper":
+        if not (settings.alpaca_paper_key_id and settings.alpaca_paper_secret):
+            raise BrokerError("Paper trading needs ALPACA_PAPER_KEY_ID and ALPACA_PAPER_SECRET.")
+        return AlpacaBroker(settings.alpaca_paper_key_id, settings.alpaca_paper_secret, mode="paper")
+    if config.mode == "live":
+        problems = []
+        if not config.live_confirmed:
+            problems.append("set LIVE_TRADING_CONFIRMED=true")
+        if not (settings.alpaca_live_key_id and settings.alpaca_live_secret):
+            problems.append("set ALPACA_LIVE_KEY_ID and ALPACA_LIVE_SECRET")
+        elif settings.alpaca_live_key_id == settings.alpaca_paper_key_id:
+            problems.append("use different keys for live and paper")
+        if problems:
+            raise LiveTradingNotAllowed("Live trading is off: " + "; ".join(problems) + ".")
+        return AlpacaBroker(settings.alpaca_live_key_id, settings.alpaca_live_secret, mode="live")
+    raise ValueError(f"Unknown TRADING_MODE {config.mode!r} (use 'paper' or 'live').")
