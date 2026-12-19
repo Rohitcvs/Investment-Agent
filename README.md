@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![LangGraph](https://img.shields.io/badge/built%20with-LangGraph-1C3C3C)
 
-A stock analysis system where specialized AI agents research a company, analyze its price trends, write a Buy/Hold/Sell report, review each other's work, and wait for a person's approval before anything is saved. Built with LangGraph.
+A stock analysis system where specialized AI agents research a company, analyze its price trends, write a Buy/Hold/Sell report, review each other's work, and wait for a person's approval before anything is saved. Customers can also turn on order placement: the approved recommendation becomes a proposed order that is checked against their limits and only placed after they approve it, in paper (simulated) trading by default. Built with LangGraph.
 
 It started as a prototype. This version hardens it into something closer to a production agent system: guardrails, human approval, an audit trail, observability, evaluations, retries and caching, a secured REST API, and CI. The full system design (architecture, data model, failure modes, scaling path) is in [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
 
@@ -31,7 +31,13 @@ graph LR
     C -->|approved and output check passes| A{human approval}
     A -->|approve| M[save to memory]
     A -->|reject| E
-    M --> E
+    M -->|trading off| E
+    M -->|trading on| P[plan order + pre-trade checks]
+    P -->|no order or blocked| E
+    P --> OA{customer approves order}
+    OA -->|reject| E
+    OA -->|approve| PL[re-check, then place order]
+    PL --> E
 ```
 
 | Step | What it does |
@@ -43,6 +49,9 @@ graph LR
 | **Critic** | Checks recency, grounding, and clarity; approves or sends feedback, up to 3 revisions |
 | **Approval** | Pauses the run until a person approves or rejects the report |
 | **Memory** | Saves the approved report per ticker, so the next run has historical context |
+| **Plan order** *(optional)* | Plain code turns Buy/Sell into a limit order sized to the customer's limits (Hold: no order) and runs pre-trade checks |
+| **Order approval** | Pauses until the customer approves this exact order (always required in live mode) |
+| **Place order** | Checks again with fresh prices, then places the order through the broker and records it |
 
 Research and technical analysis run **in parallel**, since neither depends on the other; the writer waits for both.
 
@@ -63,7 +72,8 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Persistence** | SQLite checkpointer, so a run paused for approval survives a restart; a run store records every run's status, trace ID, cost and latency | `store.py` |
 | **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `service.py` |
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
-| **Delivery** | 59 tests with scripted fake models (no API keys needed); CI runs them on every PR; Dockerfile | `tests/`, `.github/workflows/ci.yml` |
+| **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading.py`, `graph.py`, `/customers/{id}/trading`, `/orders` |
+| **Delivery** | 104 tests with scripted fake models (no API keys needed); CI runs them on every PR; Dockerfile | `tests/`, `.github/workflows/ci.yml` |
 
 ## Project structure
 
@@ -75,6 +85,7 @@ security.py       API-key auth, tenant isolation, rate limiting
 service.py        Start (sync or async), pause, resume and inspect runs
 skills.py         Versioned skill registry (every prompt lives here)
 context.py        Per-customer context store
+trading.py        Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
 store.py          SQLite checkpointer and run store (status, cost, metrics)
 api.py            FastAPI REST API
 playground.py     Streamlit UI
@@ -93,7 +104,7 @@ docs/             System design
 pip install -r requirements.txt
 cp .env.example .env          # then add your OPENAI_API_KEY
 
-pytest -v                     # 59 tests, no API key needed
+pytest -v                     # 104 tests, no API key or broker needed
 streamlit run playground.py   # UI with Approve/Reject
 uvicorn api:app --reload      # REST API, docs at http://127.0.0.1:8000/docs
 python -m evals.run_evals --gate   # evaluation run over 10 tickers, then the deployment gate
@@ -113,7 +124,13 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `GET /audit?ticker=AAPL` | Every decision made for a ticker (admin) |
 | `GET /skills` | Every registered skill and version |
 | `GET /metrics?hours=24` | Recent runs: counts by status, failure rate, approval rate, latency, cost (admin) |
-| `GET /health` | Status and configured models |
+| `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits (never above the system's) |
+| `GET /orders` | The customer's orders: proposed, blocked, placed, filled, cancelled |
+| `GET /orders/{client_order_id}` | One order, refreshed from the broker |
+| `POST /orders/{client_order_id}/cancel` | Cancel an order that hasn't filled (also stops one still waiting for approval) |
+| `GET /health` | Status, configured models, and trading mode |
+
+With trading on, a run pauses a second time with status `awaiting_order_approval` and a plain-English question (for example "Place this PAPER order: buy 4 AAPL at a limit of $100.50?"). Approve or reject it with the same `POST /reports/{run_id}/decision`.
 
 ## Evaluation
 
@@ -140,6 +157,7 @@ Results are saved to `evals/results/`, and `--baseline <file>` compares a new ru
 - **Never trust outside text.** Web results are data, not instructions: they're wrapped and scrubbed before reaching a prompt, and the customer always comes from the API key, never the request body.
 - **Every dependency is injectable.** Models, tools, memory, and the audit log are passed into `build_graph`, which is how the whole workflow is tested with scripted models.
 - **Fail gracefully.** A data outage is retried; a sub-agent that loops too long stops with a note instead of hanging the run; a crashed background run is recorded as `failed`.
+- **Agents recommend; code and people decide what to trade.** The LLM never chooses an order size or calls a broker. Plain code sizes the order from the customer's limits, checks it twice (before approval and right before placing), and nothing is placed without the customer's approval. Live trading is off unless explicitly confirmed with separate keys, and approval can't be turned off in live mode. Placing real-money orders for other people is regulated, so a production version would connect each customer's own account through a registered broker's API (for example Alpaca's Broker API) instead of a shared account.
 - **Prompts are versioned like code.** Changing a prompt means publishing a new skill version, so every report can be traced back to the exact prompts that produced it, and a bad release is one setting away from a rollback.
 
 ## Next steps
@@ -148,3 +166,5 @@ Results are saved to `evals/results/`, and `--baseline <file>` compares a new ru
 - Swap SQLite for Postgres and the worker threads for a real queue (SQS or Celery) to run across several servers
 - Replace env-variable API keys with OAuth/SSO and hashed, rotatable keys
 - Track how recommendations change between runs for the same ticker
+- Link each customer's own brokerage account with OAuth (Alpaca Broker API) instead of one shared paper account
+- Track paper-trading performance against a buy-and-hold benchmark to measure the recommendations

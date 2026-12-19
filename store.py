@@ -21,7 +21,9 @@ from datetime import datetime, timedelta, timezone
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 
-FINISHED = {"saved", "rejected", "rejected_input", "failed"}
+FINISHED = {"saved", "rejected", "rejected_input", "failed",
+            "order_placed", "order_rejected", "order_blocked", "order_failed"}
+AWAITING = {"awaiting_approval", "awaiting_order_approval"}
 
 
 def sqlite_checkpointer(path: str) -> SqliteSaver:
@@ -107,7 +109,9 @@ class RunStore:
         for status, _, _ in rows:
             by_status[status] = by_status.get(status, 0) + 1
         finished = [r for r in rows if r[0] in FINISHED]
-        decided = by_status.get("saved", 0) + by_status.get("rejected", 0)
+        saved = sum(by_status.get(s, 0) for s in ("saved", "order_placed", "order_rejected",
+                                                    "order_blocked", "order_failed"))  # report was approved
+        decided = saved + by_status.get("rejected", 0)
         durations = [r[1] for r in finished if r[1] is not None]
         costs = [r[2] for r in finished if r[2] is not None]
         return {
@@ -115,7 +119,7 @@ class RunStore:
             "runs": len(rows),
             "by_status": by_status,
             "failure_rate": round(by_status.get("failed", 0) / len(finished), 3) if finished else None,
-            "approval_rate": round(by_status.get("saved", 0) / decided, 3) if decided else None,
+            "approval_rate": round(saved / decided, 3) if decided else None,
             "avg_duration_ms": round(sum(durations) / len(durations)) if durations else None,
             "total_cost_usd": round(sum(costs), 6),
         }

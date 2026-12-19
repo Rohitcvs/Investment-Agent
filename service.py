@@ -23,7 +23,7 @@ from langgraph.types import Command
 from graph import initial_state
 from observability import estimate_cost, log_event, new_trace_id, trace_id_var
 from settings import settings
-from store import FINISHED, RunStore
+from store import AWAITING, FINISHED, RunStore
 
 
 class AnalysisService:
@@ -71,7 +71,7 @@ class AnalysisService:
         run_id, created = self._new_run(ticker, customer_id, idempotency_key)
         if created:  # a repeated key returns the original run instead of paying for a second one
             new_trace_id()
-            self._execute(run_id, initial_state(ticker, customer_id))
+            self._execute(run_id, initial_state(ticker, customer_id, run_id))
         return self.get(run_id)
 
     def submit(self, ticker: str, customer_id: str = "default", idempotency_key: str | None = None) -> dict:
@@ -79,7 +79,7 @@ class AnalysisService:
         run_id, created = self._new_run(ticker, customer_id, idempotency_key)
         if created:
             log_event("run_queued", run_id=run_id, ticker=ticker)
-            self._executor.submit(self._execute, run_id, initial_state(ticker, customer_id))
+            self._executor.submit(self._execute, run_id, initial_state(ticker, customer_id, run_id))
         return self.get(run_id)
 
     def owner(self, run_id: str) -> str | None:
@@ -90,7 +90,7 @@ class AnalysisService:
         return record["customer_id"]
 
     def decide(self, run_id: str, approved: bool, reason: str | None = None, by: str = "reviewer") -> dict:
-        if self.get(run_id)["status"] != "awaiting_approval":
+        if self.get(run_id)["status"] not in AWAITING:
             raise ValueError(f"Run {run_id} is not waiting for approval.")
         self._execute(run_id, Command(resume={"approved": approved, "reason": reason, "by": by}))
         return self.get(run_id)
@@ -100,7 +100,7 @@ class AnalysisService:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             run = self.get(run_id)
-            if run["status"] in FINISHED or run["status"] == "awaiting_approval":
+            if run["status"] in FINISHED or run["status"] in AWAITING:
                 return run
             time.sleep(0.05)
         raise TimeoutError(f"Run {run_id} did not finish within {timeout}s")
@@ -120,9 +120,11 @@ class AnalysisService:
                     "error": record["error"], "report": None}
 
         interrupts = [i.value for task in snapshot.tasks for i in task.interrupts]
-        status = "awaiting_approval" if interrupts else state.get("status")
+        status = state.get("status")
+        if interrupts:  # paused for a person: either the report review or the customer's order approval
+            status = "awaiting_order_approval" if interrupts[0].get("kind") == "order" else "awaiting_approval"
         if (record and record["status"] in ("queued", "running", "failed")
-                and status not in FINISHED and status != "awaiting_approval"):
+                and status not in FINISHED and status not in AWAITING):
             status = record["status"]  # still executing (graph state not written yet), or crashed mid-run
         usage = state.get("usage", [])
         return {
@@ -138,6 +140,8 @@ class AnalysisService:
             "revisions": state.get("revision_number", 0),
             "approval": state.get("approval"),
             "warnings": state.get("warnings", []),
+            "order": state.get("order"),
+            "pending_question": interrupts[0].get("question") if interrupts else None,
             "skills": state.get("skills"),
             "log": state.get("log", []),
             "metrics": {
