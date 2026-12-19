@@ -100,3 +100,69 @@ def test_service_reports_the_order_approval_and_resumes_it(make_graph):
 
     done = service.decide(run["run_id"], approved=True, by="acme")
     assert done["status"] == "order_placed" and done["order"]["status"] == "filled"
+
+
+# --- REST API -----------------------------------------------------------------
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from api import create_app  # noqa: E402
+from security import ApiKeyAuth  # noqa: E402
+
+
+def api_client(make_graph, **auth_kwargs):
+    store = TradingStore()
+    broker = FakeBroker(prices={"AAPL": 100.0}, cash=10_000)
+    graph, _, _, audit = make_graph(["APPROVED"], ["Recommendation: Buy."], trading_config=PAPER,
+                                    trading_store=store, broker_for=lambda c: broker)
+    auth = ApiKeyAuth(*auth_kwargs["keys"]) if auth_kwargs else None
+    app = create_app(AnalysisService(graph, runs=RunStore()), audit, trading_store=store,
+                     trading_config=PAPER, broker_for=lambda c: broker, auth=auth)
+    return TestClient(app), broker
+
+
+def test_api_turns_trading_on_then_approves_and_places_an_order(make_graph):
+    client, broker = api_client(make_graph)
+    assert client.get("/health").json()["trading"] == {"enabled": True, "mode": "paper", "kill_switch": False}
+
+    settings = {"enabled": True, "max_order_usd": 500, "max_position_pct": 0.1, "max_daily_usd": 1000}
+    assert client.put("/customers/acme/trading", json=settings).status_code == 200
+
+    run = client.post("/reports", json={"ticker": "AAPL", "customer_id": "acme"}).json()
+    assert run["status"] == "awaiting_order_approval"
+    done = client.post(f"/reports/{run['run_id']}/decision", json={"approved": True, "reviewer": "acme"}).json()
+    assert done["status"] == "order_placed"
+
+    orders = client.get("/orders", params={"customer_id": "acme"}).json()
+    assert orders[0]["status"] == "filled" and orders[0]["qty"] == 4
+    assert client.get(f"/orders/{orders[0]['client_order_id']}").json()["status"] == "filled"
+    assert client.post(f"/orders/{orders[0]['client_order_id']}/cancel").status_code == 409  # already filled
+
+
+def test_api_refuses_limits_above_the_system_ceiling(make_graph):
+    client, _ = api_client(make_graph)
+    too_big = {"enabled": True, "max_order_usd": 1_000_000}
+    assert client.put("/customers/acme/trading", json=too_big).status_code == 422
+
+
+def test_customers_cannot_see_or_cancel_each_others_orders(make_graph):
+    client, _ = api_client(make_graph, keys=({"key-acme": "acme", "key-glob": "globex"}, set()))
+    acme, globex = {"X-API-Key": "key-acme"}, {"X-API-Key": "key-glob"}
+    client.put("/customers/acme/trading", headers=acme, json={"enabled": True})
+    run = client.post("/reports", headers=acme, json={"ticker": "AAPL"}).json()
+    order_id = run["order"]["client_order_id"]
+
+    assert client.get(f"/orders/{order_id}", headers=globex).status_code == 404
+    assert client.post(f"/orders/{order_id}/cancel", headers=globex).status_code == 404
+    assert client.put("/customers/acme/trading", headers=globex, json={"enabled": False}).status_code == 403
+    assert client.get("/orders", headers=globex).json() == []
+
+
+def test_an_order_cancelled_while_waiting_is_never_placed(make_graph):
+    client, broker = api_client(make_graph)
+    client.put("/customers/acme/trading", json={"enabled": True})
+    run = client.post("/reports", json={"ticker": "AAPL", "customer_id": "acme"}).json()
+    assert client.post(f"/orders/{run['order']['client_order_id']}/cancel").json()["status"] == "canceled"
+
+    done = client.post(f"/reports/{run['run_id']}/decision", json={"approved": True}).json()
+    assert done["order"]["status"] == "canceled" and broker.calls == []

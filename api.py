@@ -9,6 +9,10 @@ Flow:
   POST /reports                     start an analysis (?async_mode=true returns 202 right away)
   GET  /reports/{run_id}            check status, the report, skill versions, cost and latency
   POST /reports/{run_id}/decision   approve or reject the draft
+  PUT  /customers/{id}/trading      turn order placement on or off and set limits (off by default)
+  GET  /orders                      the caller's orders (proposed, blocked, placed, filled, cancelled)
+  GET  /orders/{client_order_id}    one order, refreshed from the broker
+  POST /orders/{client_order_id}/cancel   cancel an order that hasn't filled
   GET  /audit                       every decision the system made (admin only)
   GET  /skills                      every registered skill and version
   GET  /metrics                     health of recent runs (admin only)
@@ -17,6 +21,10 @@ Security (see security.py):
   - Send X-API-Key. The key decides the customer, so customers only see their own runs and context.
   - POST /reports is rate limited per customer (429 + Retry-After when over the limit).
   - Send an Idempotency-Key header with POST /reports so a retried request can't start a second run.
+
+Orders: when a customer has trading on, an approved report leads to a proposed order and the
+run pauses with status "awaiting_order_approval". Approve or reject it with the same
+POST /reports/{run_id}/decision. Paper trading by default (see trading.py).
 """
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -27,6 +35,7 @@ from guardrails import validate_ticker
 from security import ApiKeyAuth, Principal, RateLimiter
 from settings import settings
 from skills import list_skills
+from trading import BrokerError, CustomerTradingProfile, TradingConfig, TradingStore
 
 
 class ReportRequest(BaseModel):
@@ -40,6 +49,13 @@ class Decision(BaseModel):
     reviewer: str = "reviewer"
 
 
+class TradingProfileIn(BaseModel):
+    enabled: bool = False
+    max_order_usd: float = 500.0
+    max_position_pct: float = 0.10
+    max_daily_usd: float = 1000.0
+
+
 class CustomerContext(BaseModel):
     risk_tolerance: str | None = None
     time_horizon: str | None = None
@@ -47,8 +63,12 @@ class CustomerContext(BaseModel):
 
 
 def create_app(service, audit: AuditLog, context_store: CustomerContextStore | None = None,
-               auth: ApiKeyAuth | None = None, rate_limiter: RateLimiter | None = None) -> FastAPI:
+               auth: ApiKeyAuth | None = None, rate_limiter: RateLimiter | None = None,
+               trading_store: TradingStore | None = None, trading_config: TradingConfig | None = None,
+               broker_for=None) -> FastAPI:
     app = FastAPI(title="Investment Agent API")
+    trading_store = trading_store or TradingStore()
+    trading_config = trading_config or TradingConfig.from_settings()
     context_store = context_store or CustomerContextStore()
     auth = auth or ApiKeyAuth(settings.api_keys, settings.admin_api_keys)
     rate_limiter = rate_limiter or RateLimiter(settings.rate_limit_per_minute)
@@ -77,7 +97,9 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
     @app.get("/health")
     def health():
         return {"status": "ok", "require_approval": settings.require_approval, "auth_enabled": auth.enabled,
-                "models": {"main": settings.main_model, "critic": settings.critic_model}}
+                "models": {"main": settings.main_model, "critic": settings.critic_model},
+                "trading": {"enabled": trading_config.enabled, "mode": trading_config.mode,
+                            "kill_switch": trading_config.kill_switch}}
 
     @app.post("/reports")
     def create_report(req: ReportRequest, response: Response, async_mode: bool = False,
@@ -130,6 +152,67 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+    @app.get("/customers/{customer_id}/trading")
+    def get_trading(customer_id: str, principal: Principal = Depends(caller)):
+        if not principal.can_access(customer_id):
+            raise HTTPException(status_code=403, detail="You can only read your own trading settings.")
+        return {**trading_store.get_profile(customer_id).__dict__, "mode": trading_config.mode,
+                "system_enabled": trading_config.enabled}
+
+    @app.put("/customers/{customer_id}/trading")
+    def set_trading(customer_id: str, profile: TradingProfileIn, principal: Principal = Depends(caller)):
+        if not principal.can_access(customer_id):
+            raise HTTPException(status_code=403, detail="You can only change your own trading settings.")
+        try:
+            saved = trading_store.set_profile(customer_id, CustomerTradingProfile(**profile.model_dump()),
+                                              trading_config)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        audit.record("trading_profile_set", customer_id=customer_id, **saved.__dict__)
+        return saved.__dict__
+
+    def own_order(client_order_id: str, principal: Principal) -> dict:
+        order = trading_store.get_order(client_order_id)
+        if order is None or not principal.can_access(order["customer_id"]):
+            raise HTTPException(status_code=404, detail="Order not found.")
+        return order
+
+    @app.get("/orders")
+    def list_orders(customer_id: str = "default", limit: int = 50, principal: Principal = Depends(caller)):
+        customer_id = principal.customer_id or customer_id
+        if not principal.can_access(customer_id):
+            raise HTTPException(status_code=403, detail="You can only see your own orders.")
+        return trading_store.orders_for(customer_id, limit=min(limit, 200))
+
+    @app.get("/orders/{client_order_id}")
+    def get_order(client_order_id: str, principal: Principal = Depends(caller)):
+        order = own_order(client_order_id, principal)
+        if order["broker_order_id"] and broker_for is not None:
+            try:  # refresh fills from the broker
+                live = broker_for(order["customer_id"]).get_order(order["broker_order_id"])
+                trading_store.update_order(client_order_id, status=str(live.get("status")),
+                                           filled_qty=live.get("filled_qty"),
+                                           filled_avg_price=live.get("filled_avg_price"))
+                order = trading_store.get_order(client_order_id)
+            except BrokerError:
+                pass  # show the last known state if the broker can't be reached
+        return order
+
+    @app.post("/orders/{client_order_id}/cancel")
+    def cancel_order(client_order_id: str, principal: Principal = Depends(caller)):
+        order = own_order(client_order_id, principal)
+        if order["status"] in ("filled", "canceled", "rejected_by_customer", "blocked", "failed"):
+            raise HTTPException(status_code=409, detail=f"Order is already {order['status']}.")
+        if order["broker_order_id"] and broker_for is not None:
+            try:
+                broker_for(order["customer_id"]).cancel_order(order["broker_order_id"])
+            except BrokerError as exc:
+                raise HTTPException(status_code=502, detail=str(exc))
+        trading_store.update_order(client_order_id, status="canceled")
+        audit.record("order_canceled", ticker=order["ticker"], customer_id=order["customer_id"],
+                     client_order_id=client_order_id)
+        return trading_store.get_order(client_order_id)
+
     @app.get("/audit")
     def audit_log(ticker: str | None = None, limit: int = 100, _: Principal = Depends(admin_only)):
         return audit.entries(ticker=ticker, limit=limit)
@@ -156,17 +239,33 @@ def _default_app() -> FastAPI:
     main_model = ChatOpenAI(model=settings.main_model, temperature=0)
     critic_model = ChatOpenAI(model=settings.critic_model, temperature=0)
 
+    from trading import make_broker
+
     audit = AuditLog(settings.audit_file)
     context_store = CustomerContextStore(settings.database_file)
+    trading_config = TradingConfig.from_settings()
+    trading_store = TradingStore(settings.database_file)
+    brokers = {}
+
+    def broker_for(customer_id: str):
+        # One shared paper account for the demo. Production: each customer's own linked account.
+        if "shared" not in brokers:
+            brokers["shared"] = make_broker(trading_config)
+        return brokers["shared"]
+
     graph = build_graph(
         main_model,
         critic_model=critic_model,
         audit=audit,
         context_store=context_store,
         checkpointer=sqlite_checkpointer(settings.database_file),  # paused runs survive restarts
+        trading_config=trading_config,
+        trading_store=trading_store,
+        broker_for=broker_for,
     )
     service = AnalysisService(graph, runs=RunStore(settings.database_file))
-    return create_app(service, audit, context_store)
+    return create_app(service, audit, context_store, trading_store=trading_store,
+                      trading_config=trading_config, broker_for=broker_for)
 
 
 try:

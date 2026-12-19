@@ -90,8 +90,28 @@ if run:
             if reject.button("❌ Reject", use_container_width=True):
                 st.session_state.run = service.decide(run["run_id"], False, reason or None, by="streamlit-user")
                 st.rerun()
+        elif run["status"] == "awaiting_order_approval":
+            st.subheader("Proposed order: awaiting your approval")
+            st.info(run["pending_question"])
+            st.json(run["order"])
+            place, skip = st.columns(2)
+            if place.button("✅ Place order", use_container_width=True):
+                st.session_state.run = service.decide(run["run_id"], True, by="streamlit-user")
+                st.rerun()
+            if skip.button("❌ Don't place", use_container_width=True):
+                st.session_state.run = service.decide(run["run_id"], False, by="streamlit-user")
+                st.rerun()
+        elif run["status"].startswith("order_"):
+            order = run.get("order") or {}
+            st.success(f"Report saved. Order {order.get('status')}: {order.get('side')} {order.get('qty')} "
+                       f"{run['ticker']} ({order.get('mode')}).")
+            for issue in order.get("issues", []):
+                st.warning(issue)
+            st.markdown(run["report"])
         elif run["status"] == "saved":
             st.success("Approved and saved to memory.")
+            if (run.get("order") or {}).get("reason"):
+                st.info(run["order"]["reason"])
             st.markdown(run["report"])
         elif run["status"] == "rejected":
             st.warning("Report rejected. It was not saved.")
