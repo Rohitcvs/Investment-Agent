@@ -73,7 +73,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `service.py` |
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading.py`, `graph.py`, `/customers/{id}/trading`, `/orders` |
-| **Delivery** | 104 tests with scripted fake models (no API keys needed); CI runs them on every PR; Dockerfile | `tests/`, `.github/workflows/ci.yml` |
+| **Delivery** | 104 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -96,15 +96,20 @@ settings.py       All configuration, from environment variables
 evals/            Dataset, scorers, evaluation runner and deployment gate
 tests/            Unit and integration tests
 docs/             System design
+requirements.txt      Runtime dependencies (what the Docker image installs)
+requirements-dev.txt  Runtime plus pytest and ruff
+pyproject.toml        pytest and ruff settings
+.github/              CI workflow (lint, tests, Docker build) and Dependabot
 ```
 
 ## Running it
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt   # app + test and lint tools (requirements.txt alone for production)
 cp .env.example .env          # then add your OPENAI_API_KEY
 
 pytest -v                     # 104 tests, no API key or broker needed
+ruff check .                  # lint (the same check CI runs)
 streamlit run playground.py   # UI with Approve/Reject
 uvicorn api:app --reload      # REST API, docs at http://127.0.0.1:8000/docs
 python -m evals.run_evals --gate   # evaluation run over 10 tickers, then the deployment gate
@@ -168,3 +173,7 @@ Results are saved to `evals/results/`, and `--baseline <file>` compares a new ru
 - Track how recommendations change between runs for the same ticker
 - Link each customer's own brokerage account with OAuth (Alpaca Broker API) instead of one shared paper account
 - Track paper-trading performance against a buy-and-hold benchmark to measure the recommendations
+
+## License
+
+[MIT](LICENSE). This is a learning project, not investment advice, and nothing here should place real-money orders without your own review.
