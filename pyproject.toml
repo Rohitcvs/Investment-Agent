@@ -1,0 +1,13 @@
+# Tool settings for the project. Dependencies stay in requirements*.txt.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [".venv", "evals/results"]
+
+[tool.ruff.lint]
+# Errors, undefined names and unused imports (F), statement checks (E4, E7, E9),
+# and import order (I). Kept small on purpose; widen it one rule set at a time.
+select = ["E4", "E7", "E9", "F", "I"]
