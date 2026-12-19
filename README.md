@@ -74,7 +74,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `server/service.py` |
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
-| **Delivery** | 104 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Delivery** | 108 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -113,7 +113,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 104 tests, no API key or broker needed
+pytest -v                             # 108 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
