@@ -46,8 +46,6 @@ from guardrails import check_report, extract_recommendation, validate_ticker
 from observability import log_event, traced_node
 from settings import settings
 from skills import get_skill
-from trading import (Broker, BrokerError, TradingConfig, TradingStore, make_broker, plan_order,
-                     pre_trade_checks)
 from tools import (
     EconomicResearcherTool,
     FinancialReportFormatter,
@@ -55,6 +53,8 @@ from tools import (
     StockDataTool,
     TechnicalIndicatorTool,
 )
+from trading import Broker, BrokerError, TradingConfig, TradingStore, make_broker, plan_order, pre_trade_checks
+
 
 class AgentState(TypedDict):
     ticker: str

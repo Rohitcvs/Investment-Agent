@@ -5,9 +5,20 @@ import httpx
 import pytest
 
 import trading
-from trading import (Account, AlpacaBroker, BrokerError, CustomerTradingProfile, FakeBroker,
-                     LiveTradingNotAllowed, Position, TradingConfig, TradingStore, make_broker,
-                     plan_order, pre_trade_checks)
+from trading import (
+    Account,
+    AlpacaBroker,
+    BrokerError,
+    CustomerTradingProfile,
+    FakeBroker,
+    LiveTradingNotAllowed,
+    Position,
+    TradingConfig,
+    TradingStore,
+    make_broker,
+    plan_order,
+    pre_trade_checks,
+)
 
 CONFIG = TradingConfig(enabled=True, mode="paper")
 PROFILE = CustomerTradingProfile(enabled=True, max_order_usd=500, max_position_pct=0.10, max_daily_usd=1000)

@@ -6,7 +6,8 @@ from fastapi.testclient import TestClient
 
 from api import create_app
 from context import CustomerContextStore
-from evals.gate import check, main as gate_main
+from evals.gate import check
+from evals.gate import main as gate_main
 from graph import initial_state
 from service import AnalysisService
 from skills import Skill, get_skill, list_skills, register
