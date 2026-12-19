@@ -1,5 +1,8 @@
-"""Order planning (no broker, no LLM)."""
-from trading import Account, CustomerTradingProfile, Position, TradingConfig, plan_order
+"""Order planning and pre-trade checks (no broker, no LLM)."""
+import pytest
+
+from trading import (Account, CustomerTradingProfile, Position, TradingConfig, plan_order,
+                     pre_trade_checks)
 
 CONFIG = TradingConfig(enabled=True, mode="paper")
 PROFILE = CustomerTradingProfile(enabled=True, max_order_usd=500, max_position_pct=0.10, max_daily_usd=1000)
@@ -46,3 +49,56 @@ def test_recommendation_text_is_not_case_sensitive():
 
 def test_each_proposal_gets_a_unique_client_order_id():
     assert plan("Buy")[0].client_order_id != plan("Buy")[0].client_order_id
+
+
+
+# --- Pre-trade checks (step 2) ----------------------------------------------------
+
+def checks(proposal, config=CONFIG, profile=PROFILE, placed_today=0.0, market_open=True, positions=()):
+    return pre_trade_checks(proposal, ACCOUNT, list(positions), profile, config, placed_today, market_open)
+
+
+def test_a_normal_order_passes_every_check():
+    assert checks(plan("Buy")[0]) == []
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({"config": TradingConfig(enabled=True, kill_switch=True)}, "kill switch"),
+    ({"config": TradingConfig(enabled=False)}, "turned off for this system"),
+    ({"profile": CustomerTradingProfile(enabled=False)}, "turned off for this customer"),
+    ({"market_open": False}, "market is closed"),
+    ({"placed_today": 900.0}, "daily limit"),
+])
+def test_checks_block_unsafe_orders(kwargs, expected):
+    assert any(expected in issue for issue in checks(plan("Buy")[0], **kwargs))
+
+
+def test_checks_catch_a_tampered_order():
+    proposal = plan("Buy")[0]
+    proposal.qty, proposal.estimated_value = 50, 5025.0       # bigger than anything the planner makes
+    issues = checks(proposal)
+    assert any("per-order limit" in i for i in issues)
+    assert any("more than 10%" in i for i in issues)
+
+
+def test_checks_reject_a_limit_price_far_from_the_market():
+    proposal = plan("Buy")[0]
+    proposal.limit_price = 120.0
+    assert any("too far" in i for i in checks(proposal))
+
+
+def test_checks_block_selling_more_than_held():
+    held = [Position("AAPL", 3, 300.0)]
+    proposal = plan("Sell", positions=held)[0]
+    proposal.qty = 10
+    assert any("more shares than" in i for i in checks(proposal, positions=held))
+
+
+def test_customers_cannot_loosen_system_limits():
+    with pytest.raises(ValueError):
+        CustomerTradingProfile(enabled=True, max_order_usd=CONFIG.max_order_usd + 1).validate(CONFIG)
+
+
+def test_live_mode_always_requires_order_approval():
+    assert TradingConfig(mode="live", require_order_approval=False).approval_required is True
+    assert TradingConfig(mode="paper", require_order_approval=False).approval_required is False
