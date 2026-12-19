@@ -127,6 +127,33 @@ class EconomicResearcherTool(BaseTool):
             return f"An error occurred during the search: {e}"
 
 
+REPORT_TITLE = "Financial Report"
+SUMMARY_HEADING = "Analysis Summary"
+_WRAPPER_HEADINGS = {REPORT_TITLE.lower(), SUMMARY_HEADING.lower()}
+
+
+def strip_report_wrapper(text: str) -> str:
+    """Remove the title, summary heading and disclaimer that the formatter adds.
+
+    The writer revises its previous draft, so the model often copies those parts back
+    into its answer. Stripping them first keeps the formatter idempotent: a report
+    always has exactly one title and one disclaimer, however many revisions it took.
+    """
+    body = text.strip().replace("\\$", "$")
+    lines = body.splitlines()
+    # Leading wrapper headings (in any order, with any heading level or blank lines).
+    while lines and (not lines[0].strip() or lines[0].strip().lstrip("#").strip().lower() in _WRAPPER_HEADINGS):
+        lines.pop(0)
+    body = "\n".join(lines)
+    # The standard disclaimer sentence wherever it appears, then any heading or
+    # bold label left with nothing under it.
+    body = body.replace(DISCLAIMER, "")
+    body = re.sub(r"(?im)^[ \t]*#{1,6}[ \t]*disclaimer[ \t]*:?[ \t]*$", "", body)
+    body = re.sub(r"(?im)^[ \t]*\*{0,2}disclaimer\*{0,2}[ \t]*:?[ \t]*\*{0,2}[ \t]*$", "", body)
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return body.strip()
+
+
 class FinancialReportFormatter(BaseTool):
     """Wraps the analysis in a consistent Markdown report.
 
@@ -138,8 +165,8 @@ class FinancialReportFormatter(BaseTool):
 
     def _run(self, data: str) -> str:
         # Escape any $ that isn't already escaped, so Streamlit doesn't render it as math.
-        safe = re.sub(r"(?<!\\)\$", r"\\$", data.strip())
-        return f"# Financial Report\n\n## Analysis Summary\n{safe}\n\n## Disclaimer\n{DISCLAIMER}\n"
+        safe = re.sub(r"(?<!\\)\$", r"\\$", strip_report_wrapper(data))
+        return f"# {REPORT_TITLE}\n\n## {SUMMARY_HEADING}\n{safe}\n\n## Disclaimer\n{DISCLAIMER}\n"
 
 
 # One lock per memory file. save() is read-modify-write, so without a lock two
