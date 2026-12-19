@@ -49,6 +49,7 @@ from agents.tools import (
     MemoryTool,
     StockDataTool,
     TechnicalIndicatorTool,
+    strip_report_wrapper,
 )
 from core.audit import AuditLog
 from core.observability import log_event, traced_node
@@ -203,7 +204,7 @@ def build_graph(
         if state.get("criticism"):
             # Revise the previous draft instead of starting over.
             prompt += (
-                f"\n## Your previous draft\n{state['draft_report']}\n\n"
+                f"\n## Your previous draft\n{strip_report_wrapper(state['draft_report'])}\n\n"
                 f"## Editor feedback (revision {state['revision_number']} of {max_revisions})\n"
                 f"{state['criticism']}\n\nRevise the draft to address every point."
             )
