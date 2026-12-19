@@ -13,7 +13,7 @@ It asks the registry for a skill, so:
 """
 from dataclasses import dataclass
 
-from settings import settings
+from core.settings import settings
 
 
 @dataclass(frozen=True)

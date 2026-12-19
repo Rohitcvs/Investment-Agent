@@ -12,12 +12,12 @@ import pandas as pd
 import streamlit as st
 from langchain_openai import ChatOpenAI
 
-from audit import AuditLog
-from context import CustomerContextStore
-from graph import build_graph
-from service import AnalysisService
-from settings import settings
-from store import RunStore, sqlite_checkpointer
+from agents.context import CustomerContextStore
+from agents.graph import build_graph
+from core.audit import AuditLog
+from core.settings import settings
+from core.store import RunStore, sqlite_checkpointer
+from server.service import AnalysisService
 
 if not os.environ.get("OPENAI_API_KEY"):
     st.error("OPENAI_API_KEY environment variable not set! Add it to a .env file.")

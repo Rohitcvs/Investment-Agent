@@ -4,9 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from graph import initial_state
-from guardrails import validate_ticker
-from service import AnalysisService
+from agents.graph import initial_state
+from agents.guardrails import validate_ticker
+from server.service import AnalysisService
 from tests.conftest import call
 
 CONFIG = {"configurable": {"thread_id": "test"}}

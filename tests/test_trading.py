@@ -4,8 +4,8 @@ import dataclasses
 import httpx
 import pytest
 
-import trading
-from trading import (
+from trading import orders as trading
+from trading.orders import (
     Account,
     AlpacaBroker,
     BrokerError,

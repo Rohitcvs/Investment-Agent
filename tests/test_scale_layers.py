@@ -4,14 +4,14 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from api import create_app
-from context import CustomerContextStore
+from agents.context import CustomerContextStore
+from agents.graph import initial_state
+from agents.skills import Skill, get_skill, list_skills, register
+from core.store import RunStore, sqlite_checkpointer
 from evals.gate import check
 from evals.gate import main as gate_main
-from graph import initial_state
-from service import AnalysisService
-from skills import Skill, get_skill, list_skills, register
-from store import RunStore, sqlite_checkpointer
+from server.api import create_app
+from server.service import AnalysisService
 
 CONFIG = {"configurable": {"thread_id": "test"}}
 

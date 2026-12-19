@@ -29,13 +29,13 @@ POST /reports/{run_id}/decision. Paper trading by default (see trading.py).
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from audit import AuditLog
-from context import CustomerContextStore
-from guardrails import validate_ticker
-from security import ApiKeyAuth, Principal, RateLimiter
-from settings import settings
-from skills import list_skills
-from trading import BrokerError, CustomerTradingProfile, TradingConfig, TradingStore
+from agents.context import CustomerContextStore
+from agents.guardrails import validate_ticker
+from agents.skills import list_skills
+from core.audit import AuditLog
+from core.settings import settings
+from server.security import ApiKeyAuth, Principal, RateLimiter
+from trading.orders import BrokerError, CustomerTradingProfile, TradingConfig, TradingStore
 
 
 class ReportRequest(BaseModel):
@@ -231,15 +231,15 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
 def _default_app() -> FastAPI:
     from langchain_openai import ChatOpenAI
 
-    from graph import build_graph
-    from service import AnalysisService
-    from store import RunStore, sqlite_checkpointer
+    from agents.graph import build_graph
+    from core.store import RunStore, sqlite_checkpointer
+    from server.service import AnalysisService
 
     # Create the models first: without an API key this fails before any files are written.
     main_model = ChatOpenAI(model=settings.main_model, temperature=0)
     critic_model = ChatOpenAI(model=settings.critic_model, temperature=0)
 
-    from trading import make_broker
+    from trading.orders import make_broker
 
     audit = AuditLog(settings.audit_file)
     context_store = CustomerContextStore(settings.database_file)

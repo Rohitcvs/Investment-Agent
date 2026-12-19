@@ -1,6 +1,6 @@
 """Evaluation scorers."""
+from agents.tools import FinancialReportFormatter
 from evals.scorers import evaluate_run, extract_recommendation, grounding_ratio, has_disclaimer, summarize
-from tools import FinancialReportFormatter
 
 
 def test_extract_recommendation_uses_the_final_call():

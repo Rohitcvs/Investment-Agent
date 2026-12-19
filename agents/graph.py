@@ -40,20 +40,20 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from audit import AuditLog
-from context import CustomerContextStore, context_as_prompt
-from guardrails import check_report, extract_recommendation, validate_ticker
-from observability import log_event, traced_node
-from settings import settings
-from skills import get_skill
-from tools import (
+from agents.context import CustomerContextStore, context_as_prompt
+from agents.guardrails import check_report, extract_recommendation, validate_ticker
+from agents.skills import get_skill
+from agents.tools import (
     EconomicResearcherTool,
     FinancialReportFormatter,
     MemoryTool,
     StockDataTool,
     TechnicalIndicatorTool,
 )
-from trading import Broker, BrokerError, TradingConfig, TradingStore, make_broker, plan_order, pre_trade_checks
+from core.audit import AuditLog
+from core.observability import log_event, traced_node
+from core.settings import settings
+from trading.orders import Broker, BrokerError, TradingConfig, TradingStore, make_broker, plan_order, pre_trade_checks
 
 
 class AgentState(TypedDict):
@@ -435,7 +435,7 @@ def build_graph(
 
 def _proposal_from(order: dict, latest_price: float):
     """Rebuild a proposal from state, with the fresh latest price, so it can be checked again."""
-    from trading import OrderProposal
+    from trading.orders import OrderProposal
     fields = {k: order[k] for k in ("customer_id", "ticker", "side", "qty", "limit_price",
                                      "estimated_value", "mode", "reason", "client_order_id")}
     return OrderProposal(latest_price=latest_price, **fields)

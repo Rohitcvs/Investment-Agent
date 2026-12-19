@@ -28,7 +28,7 @@ from typing import Protocol
 
 import httpx
 
-from settings import settings
+from core.settings import settings
 
 PAPER_URL = "https://paper-api.alpaca.markets"
 LIVE_URL = "https://api.alpaca.markets"

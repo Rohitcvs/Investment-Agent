@@ -11,7 +11,7 @@ import functools
 import time
 from typing import Callable
 
-from observability import log_event
+from core.observability import log_event
 
 
 def with_retry(attempts: int = 3, base_delay: float = 0.5, sleep: Callable[[float], None] = time.sleep):

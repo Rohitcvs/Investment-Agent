@@ -1,10 +1,10 @@
 """The full order flow through the graph and the service, with a fake broker (no real orders)."""
 from langgraph.types import Command
 
-from graph import initial_state
-from service import AnalysisService
-from store import RunStore
-from trading import CustomerTradingProfile, FakeBroker, TradingConfig, TradingStore
+from agents.graph import initial_state
+from core.store import RunStore
+from server.service import AnalysisService
+from trading.orders import CustomerTradingProfile, FakeBroker, TradingConfig, TradingStore
 
 CONFIG = {"configurable": {"thread_id": "order-test"}}
 PAPER = TradingConfig(enabled=True, mode="paper")
@@ -106,8 +106,8 @@ def test_service_reports_the_order_approval_and_resumes_it(make_graph):
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from api import create_app  # noqa: E402
-from security import ApiKeyAuth  # noqa: E402
+from server.api import create_app  # noqa: E402
+from server.security import ApiKeyAuth  # noqa: E402
 
 
 def api_client(make_graph, **auth_kwargs):
