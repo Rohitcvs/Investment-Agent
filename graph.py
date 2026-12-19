@@ -2,11 +2,17 @@
 Multi-agent investment analysis workflow, built with LangGraph.
 
     START ─► validate ─┬─► research ──┐
-              │        └─► technical ─┴─► writer ─► critic ─(approved / cap)─► approval ─(yes)─► memory ─► END
-              │                             ▲          │                          │
-           (invalid)                        └──────────┘                        (no)
-              ▼                            (revise)                               ▼
-             END                                                                 END
+              │        └─► technical ─┴─► writer ─► critic ─(approved / cap)─► approval ─(yes)─► memory ─┐
+              │                             ▲          │                          │                       │
+           (invalid)                        └──────────┘                        (no)                      │
+              ▼                            (revise)                               ▼                       │
+             END                                                                 END                      │
+                                                                                                          │
+    (trading on for this customer; otherwise memory ─► END) ◄───────────────────────────────────────────────────────────────────────────┘
+        plan_order ─(order, checks pass)─► order_approval ─(yes)─► place_order ─► END
+             │ (no order / blocked)              │ (no)
+             ▼                                   ▼
+            END                                 END
 
 Layers covered:
 - Guardrails: input validation, a step limit on each sub-agent, the critic with
@@ -19,6 +25,9 @@ Layers covered:
 - Skills: every prompt comes from a versioned skill (skills.py), and each run
   records which versions it used.
 - Customer context: loaded once in `validate`, then read by the writer and critic.
+- Trading (trading.py): plain code, not an LLM, turns an approved report into an order,
+  checks it against the customer's limits, waits for the customer's approval, and
+  checks again right before placing it. Paper mode by default; off unless turned on.
 """
 import operator
 from typing import Annotated, Optional, TypedDict
@@ -33,10 +42,12 @@ from langgraph.types import interrupt
 
 from audit import AuditLog
 from context import CustomerContextStore, context_as_prompt
-from guardrails import check_report, validate_ticker
+from guardrails import check_report, extract_recommendation, validate_ticker
 from observability import log_event, traced_node
 from settings import settings
 from skills import get_skill
+from trading import (Broker, BrokerError, TradingConfig, TradingStore, make_broker, plan_order,
+                     pre_trade_checks)
 from tools import (
     EconomicResearcherTool,
     FinancialReportFormatter,
@@ -48,6 +59,7 @@ from tools import (
 class AgentState(TypedDict):
     ticker: str
     customer_id: str
+    run_id: Optional[str]             # links orders back to the run that proposed them
     customer_context: Optional[dict]  # loaded once at the start; every later node reads it
     skills: Optional[dict]            # skill versions used, e.g. {"writer": "1.1.0"}
     status: str                       # running, rejected_input, approved, rejected, saved
@@ -60,6 +72,7 @@ class AgentState(TypedDict):
     revision_number: int
     approval: Optional[dict]          # {"approved": bool, "by": ..., "reason": ...}
     warnings: list[str]               # output-check problems still open when the revision cap was hit
+    order: Optional[dict]             # the proposed or placed order, and why (see trading.py)
     log: Annotated[list[str], operator.add]      # short human-readable trace
     usage: Annotated[list[dict], operator.add]   # per-node timing and token usage
 
@@ -90,6 +103,9 @@ def build_graph(
     checkpointer=None,
     context_store: CustomerContextStore | None = None,
     skill_versions: dict | None = None,
+    trading_config: TradingConfig | None = None,
+    trading_store: TradingStore | None = None,
+    broker_for=None,
 ):
     """Build the workflow. Every dependency can be swapped, which is how the tests run without real APIs."""
     memory = memory or MemoryTool(file_path=settings.memory_file)
@@ -98,6 +114,18 @@ def build_graph(
     require_approval = settings.require_approval if require_approval is None else require_approval
     max_revisions = settings.max_revisions if max_revisions is None else max_revisions
     formatter = FinancialReportFormatter()
+    trading_config = trading_config or TradingConfig.from_settings()
+    trading_store = trading_store or TradingStore()
+    _brokers: dict[str, Broker] = {}
+
+    def get_broker(customer_id: str) -> Broker:
+        """The broker for this customer. Built only when an order is planned, so analysis never needs keys."""
+        if broker_for is not None:
+            return broker_for(customer_id)
+        if "shared" not in _brokers:
+            # One shared account for the demo; production would use each customer's own linked account.
+            _brokers["shared"] = make_broker(trading_config)
+        return _brokers["shared"]
 
     # Prompts come from the versioned skill registry, not hard-coded strings.
     skills = {name: get_skill(name, pins=skill_versions)
@@ -246,6 +274,107 @@ def build_graph(
         audit.record("report_saved", ticker=state["ticker"])
         return {"status": "saved", "log": [f"memory: {result}"]}
 
+    @traced_node("plan_order")
+    def plan_order_node(state: AgentState) -> dict:
+        customer_id = state.get("customer_id", "default")
+        run_id = state.get("run_id") or ""
+        profile = trading_store.get_profile(customer_id)
+        recommendation = extract_recommendation(state.get("final_report"))
+        try:
+            broker = get_broker(customer_id)
+            price = broker.latest_price(state["ticker"])
+            account, positions = broker.get_account(), broker.get_positions()
+            market_open = broker.is_market_open()
+        except (BrokerError, ValueError) as exc:
+            audit.record("order_failed", ticker=state["ticker"], customer_id=customer_id, stage="plan",
+                         error=str(exc))
+            return {"order": {"status": "failed", "reason": str(exc)}, "status": "order_failed",
+                    "log": [f"plan_order: broker error ({exc})"]}
+        proposal, reason = plan_order(customer_id, state["ticker"], recommendation, price, account,
+                                      positions, profile, trading_config, broker.mode)
+        if proposal is None:
+            audit.record("order_skipped", ticker=state["ticker"], customer_id=customer_id, reason=reason)
+            return {"order": {"status": "no_order", "reason": reason}, "log": [f"plan_order: {reason}"]}
+        issues = pre_trade_checks(proposal, account, positions, profile, trading_config,
+                                  trading_store.placed_today_usd(customer_id), market_open)
+        if issues:
+            trading_store.record_order(run_id, proposal, status="blocked", error="; ".join(issues))
+            audit.record("order_blocked", ticker=state["ticker"], customer_id=customer_id,
+                         order=proposal.to_dict(), issues=issues)
+            return {"order": {**proposal.to_dict(), "status": "blocked", "issues": issues},
+                    "status": "order_blocked", "log": [f"plan_order: blocked ({len(issues)} checks failed)"]}
+        trading_store.record_order(run_id, proposal, status="proposed")
+        audit.record("order_proposed", ticker=state["ticker"], customer_id=customer_id, order=proposal.to_dict())
+        return {"order": {**proposal.to_dict(), "status": "proposed"},
+                "log": [f"plan_order: proposed {proposal.side} {proposal.qty} @ {proposal.limit_price} ({proposal.mode})"]}
+
+    @traced_node("order_approval")
+    def order_approval_node(state: AgentState) -> dict:
+        order = state["order"]
+        if not trading_config.approval_required:      # paper only: live mode always asks
+            decision = {"approved": True, "by": "auto", "reason": "order approval not required (paper mode)"}
+        else:
+            # Pause until the customer approves this exact order. No side effects before this line.
+            answer = interrupt({
+                "kind": "order",
+                "ticker": state["ticker"],
+                "order": order,
+                "question": (f"Place this {order['mode'].upper()} order: {order['side']} {order['qty']} "
+                             f"{state['ticker']} at a limit of ${order['limit_price']:,.2f} "
+                             f"(about ${order['estimated_value']:,.2f})?"),
+            })
+            decision = {"approved": bool(answer.get("approved")), "by": answer.get("by", "customer"),
+                        "reason": answer.get("reason")}
+        audit.record("order_decision", ticker=state["ticker"], client_order_id=order["client_order_id"],
+                     mode=order["mode"], **decision)
+        if decision["approved"]:
+            return {"order": {**order, "approval": decision}, "log": [f"order_approval: approved by {decision['by']}"]}
+        trading_store.update_order(order["client_order_id"], status="rejected_by_customer")
+        return {"order": {**order, "status": "rejected_by_customer", "approval": decision},
+                "status": "order_rejected", "log": ["order_approval: rejected"]}
+
+    @traced_node("place_order")
+    def place_order_node(state: AgentState) -> dict:
+        order = state["order"]
+        customer_id = state.get("customer_id", "default")
+        profile = trading_store.get_profile(customer_id)
+        coid = order["client_order_id"]
+        if (trading_store.get_order(coid) or {}).get("status") == "canceled":
+            # The customer cancelled it (POST /orders/{id}/cancel) while it waited for approval.
+            audit.record("order_skipped", ticker=state["ticker"], customer_id=customer_id,
+                         client_order_id=coid, reason="cancelled before placing")
+            return {"order": {**order, "status": "canceled"}, "status": "order_rejected",
+                    "log": ["place_order: cancelled before placing"]}
+        try:
+            broker = get_broker(customer_id)
+            # Check again with fresh data: time has passed since planning (approval can take hours).
+            price = broker.latest_price(state["ticker"])
+            account, positions = broker.get_account(), broker.get_positions()
+            proposal = _proposal_from(order, price)
+            issues = pre_trade_checks(proposal, account, positions, profile, trading_config,
+                                      trading_store.placed_today_usd(customer_id), broker.is_market_open())
+            if issues:
+                trading_store.update_order(coid, status="blocked", error="; ".join(issues))
+                audit.record("order_blocked", ticker=state["ticker"], customer_id=customer_id,
+                             client_order_id=coid, issues=issues, stage="before_placing")
+                return {"order": {**order, "status": "blocked", "issues": issues}, "status": "order_blocked",
+                        "log": ["place_order: blocked by checks before placing"]}
+            placed = broker.place_limit_order(state["ticker"], order["qty"], order["side"],
+                                              order["limit_price"], coid)
+        except BrokerError as exc:
+            trading_store.update_order(coid, status="failed", error=str(exc))
+            audit.record("order_failed", ticker=state["ticker"], customer_id=customer_id,
+                         client_order_id=coid, error=str(exc))
+            return {"order": {**order, "status": "failed", "error": str(exc)}, "status": "order_failed",
+                    "log": [f"place_order: failed ({exc})"]}
+        broker_status = str(placed.get("status", "accepted"))
+        trading_store.update_order(coid, status=broker_status, broker_order_id=placed.get("id"),
+                                   filled_qty=placed.get("filled_qty"), filled_avg_price=placed.get("filled_avg_price"))
+        audit.record("order_placed", ticker=state["ticker"], customer_id=customer_id, client_order_id=coid,
+                     broker_order_id=placed.get("id"), mode=order["mode"], broker_status=broker_status)
+        return {"order": {**order, "status": broker_status, "broker_order_id": placed.get("id")},
+                "status": "order_placed", "log": [f"place_order: {broker_status} ({order['mode']})"]}
+
     # --- Routing -----------------------------------------------------------
 
     def route_after_validate(state: AgentState):
@@ -259,6 +388,17 @@ def build_graph(
     def route_after_approval(state: AgentState) -> str:
         return "memory" if state["approval"]["approved"] else END
 
+    def route_after_memory(state: AgentState) -> str:
+        if not trading_config.enabled:
+            return END
+        return "plan_order" if trading_store.get_profile(state.get("customer_id", "default")).enabled else END
+
+    def route_after_plan(state: AgentState) -> str:
+        return "order_approval" if (state.get("order") or {}).get("status") == "proposed" else END
+
+    def route_after_order_approval(state: AgentState) -> str:
+        return "place_order" if state["order"].get("status") == "proposed" else END
+
     # --- Graph -------------------------------------------------------------
 
     workflow = StateGraph(AgentState)
@@ -269,6 +409,9 @@ def build_graph(
     workflow.add_node("critic", critic_node)
     workflow.add_node("approval", approval_node)
     workflow.add_node("memory", memory_node)
+    workflow.add_node("plan_order", plan_order_node)
+    workflow.add_node("order_approval", order_approval_node)
+    workflow.add_node("place_order", place_order_node)
 
     workflow.add_edge(START, "validate")
     workflow.add_conditional_edges("validate", route_after_validate, ["research", "technical", END])
@@ -276,7 +419,10 @@ def build_graph(
     workflow.add_edge("writer", "critic")
     workflow.add_conditional_edges("critic", route_after_critic, ["writer", "approval"])
     workflow.add_conditional_edges("approval", route_after_approval, ["memory", END])
-    workflow.add_edge("memory", END)
+    workflow.add_conditional_edges("memory", route_after_memory, ["plan_order", END])
+    workflow.add_conditional_edges("plan_order", route_after_plan, ["order_approval", END])
+    workflow.add_conditional_edges("order_approval", route_after_order_approval, ["place_order", END])
+    workflow.add_edge("place_order", END)
 
     # A checkpointer saves the graph's state after every step. It's what lets a run pause for
     # approval and resume later, and lets us look up any run's status by its ID.
@@ -287,10 +433,19 @@ def build_graph(
     return workflow.compile(checkpointer=checkpointer)
 
 
-def initial_state(ticker: str, customer_id: str = "default") -> AgentState:
+def _proposal_from(order: dict, latest_price: float):
+    """Rebuild a proposal from state, with the fresh latest price, so it can be checked again."""
+    from trading import OrderProposal
+    fields = {k: order[k] for k in ("customer_id", "ticker", "side", "qty", "limit_price",
+                                     "estimated_value", "mode", "reason", "client_order_id")}
+    return OrderProposal(latest_price=latest_price, **fields)
+
+
+def initial_state(ticker: str, customer_id: str = "default", run_id: str | None = None) -> AgentState:
     return {
         "ticker": (ticker or "").strip().upper(),
         "customer_id": customer_id,
+        "run_id": run_id,
         "customer_context": None,
         "skills": None,
         "status": "running",
@@ -303,6 +458,7 @@ def initial_state(ticker: str, customer_id: str = "default") -> AgentState:
         "revision_number": 0,
         "approval": None,
         "warnings": [],
+        "order": None,
         "log": [],
         "usage": [],
     }
