@@ -1,13 +1,13 @@
 """Observability and optimization: usage tracking, cost estimates, retries, and caching."""
 import pandas as pd
 import pytest
+from langchain_core.messages import AIMessage
 
 import tools
 from observability import estimate_cost
 from resilience import TTLCache, with_retry
 from service import AnalysisService
 from tests.conftest import usage
-from langchain_core.messages import AIMessage
 
 
 def test_each_step_records_timing_and_tokens(make_graph):
@@ -57,7 +57,11 @@ def test_cache_expires_after_ttl():
     now = [0.0]
     cache = TTLCache(ttl_seconds=60, clock=lambda: now[0])
     calls = []
-    compute = lambda: calls.append(1) or len(calls)
+
+    def compute():
+        calls.append(1)
+        return len(calls)
+
 
     assert cache.get_or_compute("k", compute) == 1
     assert cache.get_or_compute("k", compute) == 1    # cached

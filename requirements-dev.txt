@@ -1,0 +1,4 @@
+# Everything needed to run the app, plus the tools for tests and linting.
+-r requirements.txt
+pytest>=8.0
+ruff>=0.15

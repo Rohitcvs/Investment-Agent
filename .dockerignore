@@ -5,3 +5,9 @@ __pycache__
 report_memory.json
 audit_log.jsonl
 evals/results
+.venv
+venv
+.ruff_cache
+.github
+agent.db
+*.db-journal
