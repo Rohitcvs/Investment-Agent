@@ -3,10 +3,10 @@ import pandas as pd
 import pytest
 from langchain_core.messages import AIMessage
 
-import tools
-from observability import estimate_cost
-from resilience import TTLCache, with_retry
-from service import AnalysisService
+from agents import tools
+from core.observability import estimate_cost
+from core.resilience import TTLCache, with_retry
+from server.service import AnalysisService
 from tests.conftest import usage
 
 

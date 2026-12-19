@@ -20,7 +20,7 @@ The other guardrails live in the graph:
 """
 import re
 
-from observability import log_event
+from core.observability import log_event
 
 # 1-5 letters, optionally followed by a class or exchange suffix: AAPL, BRK.B, BRK-B, SHOP.TO
 TICKER_PATTERN = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")

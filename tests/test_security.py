@@ -3,13 +3,13 @@ import sqlite3
 
 from fastapi.testclient import TestClient
 
-from api import create_app
-from graph import initial_state
-from guardrails import check_report, wrap_untrusted
-from security import ApiKeyAuth, RateLimiter
-from service import AnalysisService
-from skills import get_skill
-from store import RunStore
+from agents.graph import initial_state
+from agents.guardrails import check_report, wrap_untrusted
+from agents.skills import get_skill
+from core.store import RunStore
+from server.api import create_app
+from server.security import ApiKeyAuth, RateLimiter
+from server.service import AnalysisService
 
 CONFIG = {"configurable": {"thread_id": "sec"}}
 ACME, GLOBEX, ADMIN = {"X-API-Key": "key-acme"}, {"X-API-Key": "key-globex"}, {"X-API-Key": "key-admin"}
@@ -164,7 +164,7 @@ def test_open_issues_are_shown_to_the_reviewer_at_the_revision_cap(make_graph):
 # --- Least privilege ---------------------------------------------------------
 
 def test_agents_get_a_read_only_memory_tool(tmp_path):
-    from tools import MemoryTool
+    from agents.tools import MemoryTool
     memory = MemoryTool(file_path=str(tmp_path / "memory.json"))
     memory.save("AAPL", "Approved report: Hold.")
     reader = memory.read_only_view()

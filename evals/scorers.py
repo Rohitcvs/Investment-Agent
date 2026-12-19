@@ -8,8 +8,8 @@ import re
 
 from pydantic import BaseModel, Field
 
-from guardrails import extract_recommendation  # noqa: F401  (shared with the runtime output check)
-from tools import DISCLAIMER
+from agents.guardrails import extract_recommendation  # noqa: F401  (shared with the runtime output check)
+from agents.tools import DISCLAIMER
 
 _FIGURE = re.compile(r"-?\d[\d,]*\.\d+%?|-?\d[\d,]*%")  # figures like 61.2, 1,234.50 or 12%
 

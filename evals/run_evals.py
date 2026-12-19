@@ -13,9 +13,9 @@ import json
 import os
 from datetime import datetime
 
-from audit import AuditLog
+from agents.tools import MemoryTool
+from core.audit import AuditLog
 from evals.scorers import evaluate_run, summarize
-from tools import MemoryTool
 
 HERE = os.path.dirname(__file__)
 
@@ -39,9 +39,9 @@ def main():
 
     from langchain_openai import ChatOpenAI
 
-    from graph import build_graph
-    from service import AnalysisService
-    from settings import settings
+    from agents.graph import build_graph
+    from core.settings import settings
+    from server.service import AnalysisService
 
     with open(os.path.join(HERE, "dataset.json")) as f:
         tickers = args.tickers or json.load(f)["tickers"]

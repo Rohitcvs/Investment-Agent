@@ -9,7 +9,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-from observability import trace_id_var
+from core.observability import trace_id_var
 
 
 class AuditLog:

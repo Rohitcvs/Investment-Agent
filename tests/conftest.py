@@ -9,9 +9,9 @@ from langchain_core.tools import tool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from audit import AuditLog  # noqa: E402
-from graph import build_graph  # noqa: E402
-from tools import MemoryTool  # noqa: E402
+from agents.graph import build_graph  # noqa: E402
+from agents.tools import MemoryTool  # noqa: E402
+from core.audit import AuditLog  # noqa: E402
 
 
 class FakeModel(GenericFakeChatModel):

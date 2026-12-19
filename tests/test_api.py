@@ -1,8 +1,8 @@
 """The REST API, end to end with scripted models."""
 from fastapi.testclient import TestClient
 
-from api import create_app
-from service import AnalysisService
+from server.api import create_app
+from server.service import AnalysisService
 
 
 def test_api_full_approval_flow(make_graph):
