@@ -3,6 +3,7 @@
 [![CI](https://github.com/Rohitcvs/Investment-Agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Rohitcvs/Investment-Agent/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![LangGraph](https://img.shields.io/badge/built%20with-LangGraph-1C3C3C)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 A stock analysis system where specialized AI agents research a company, analyze its price trends, write a Buy/Hold/Sell report, review each other's work, and wait for a person's approval before anything is saved. Customers can also turn on order placement: the approved recommendation becomes a proposed order that is checked against their limits and only placed after they approve it, in paper (simulated) trading by default. Built with LangGraph.
 
@@ -109,14 +110,21 @@ pyproject.toml        pytest and ruff settings
 ## Running it
 
 ```bash
-pip install -r requirements-dev.txt   # app + test and lint tools (requirements.txt alone for production)
-cp .env.example .env          # then add your OPENAI_API_KEY
+pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
+cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                     # 104 tests, no API key or broker needed
-ruff check .                  # lint (the same check CI runs)
-streamlit run playground.py   # UI with Approve/Reject
-uvicorn server.api:app --reload      # REST API, docs at http://127.0.0.1:8000/docs
-python -m evals.run_evals --gate   # evaluation run over 10 tickers, then the deployment gate
+pytest -v                             # 104 tests, no API key or broker needed
+ruff check .                          # lint (the same check CI runs)
+streamlit run playground.py           # UI with Approve/Reject
+uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
+python -m evals.run_evals --gate      # evaluation run over 10 tickers, then the deployment gate
+```
+
+Or run the API in Docker:
+
+```bash
+docker build -t investment-agent .
+docker run -p 8000:8000 --env-file .env investment-agent
 ```
 
 ### API
@@ -125,7 +133,7 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 
 | Endpoint | Purpose |
 |---|---|
-| `PUT /customers/{id}/context` `{"risk_tolerance": "low"}` | Set a customer's context |
+| `PUT /customers/{id}/context` `{"risk_tolerance": "low"}` | Set a customer's context (`GET` reads it) |
 | `POST /reports` `{"ticker": "AAPL"}` | Start an analysis; returns `awaiting_approval` with the draft. Optional `Idempotency-Key` header; rate limited per customer |
 | `POST /reports?async_mode=true` | Same, but returns `202` immediately; poll `GET /reports/{run_id}` |
 | `POST /reports/{run_id}/decision` `{"approved": true}` | Approve or reject the draft |
@@ -133,7 +141,7 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `GET /audit?ticker=AAPL` | Every decision made for a ticker (admin) |
 | `GET /skills` | Every registered skill and version |
 | `GET /metrics?hours=24` | Recent runs: counts by status, failure rate, approval rate, latency, cost (admin) |
-| `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits (never above the system's) |
+| `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits, never above the system's (`GET` reads them) |
 | `GET /orders` | The customer's orders: proposed, blocked, placed, filled, cancelled |
 | `GET /orders/{client_order_id}` | One order, refreshed from the broker |
 | `POST /orders/{client_order_id}/cancel` | Cancel an order that hasn't filled (also stops one still waiting for approval) |
