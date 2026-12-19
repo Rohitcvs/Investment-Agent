@@ -54,15 +54,15 @@ flowchart LR
 
 | Layer | Responsibility | Where |
 |---|---|---|
-| API | Validation, authentication, tenant isolation, rate limiting, idempotency | `api.py`, `security.py` |
-| Service | One entry point for API, UI and evals; sync or async runs; pause and resume | `service.py` |
-| Orchestration | Agent graph: parallel fan-out, critic loop, approval interrupt | `graph.py` |
-| Skills | Every prompt is a versioned, reusable skill | `skills.py` |
-| Tools | Data fetching with retries and caching; untrusted content wrapped | `tools.py`, `resilience.py` |
-| Guardrails | Input validation, step limits, revision cap, output check, prompt-injection defense, human approval | `guardrails.py`, `graph.py` |
-| State | Checkpoints, run records, customer context, report memory | `store.py`, `context.py`, `tools.py` |
-| Observability | JSON logs with a trace ID, per-step timing, tokens and cost, optional LangSmith traces | `observability.py` |
-| Audit | Append-only record of every decision | `audit.py` |
+| API | Validation, authentication, tenant isolation, rate limiting, idempotency | `server/api.py`, `server/security.py` |
+| Service | One entry point for API, UI and evals; sync or async runs; pause and resume | `server/service.py` |
+| Orchestration | Agent graph: parallel fan-out, critic loop, approval interrupt | `agents/graph.py` |
+| Skills | Every prompt is a versioned, reusable skill | `agents/skills.py` |
+| Tools | Data fetching with retries and caching; untrusted content wrapped | `agents/tools.py`, `core/resilience.py` |
+| Guardrails | Input validation, step limits, revision cap, output check, prompt-injection defense, human approval | `agents/guardrails.py`, `agents/graph.py` |
+| State | Checkpoints, run records, customer context, report memory | `core/store.py`, `agents/context.py`, `agents/tools.py` |
+| Observability | JSON logs with a trace ID, per-step timing, tokens and cost, optional LangSmith traces | `core/observability.py` |
+| Audit | Append-only record of every decision | `core/audit.py` |
 | Quality | Eval dataset, scorers, LLM judge, deployment gate | `evals/` |
 
 ## 4. Request lifecycle

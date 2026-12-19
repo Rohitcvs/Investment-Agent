@@ -59,43 +59,47 @@ Research and technical analysis run **in parallel**, since neither depends on th
 
 | Layer | What's implemented | Where |
 |---|---|---|
-| **Guardrails** | Input validation; a step limit on each sub-agent's tool loop; critic with revision cap; a code-based output check the critic can't skip; web results wrapped as untrusted data with injection phrases removed; read-only tools for agents; human approval before saving | `guardrails.py`, `graph.py`, `tools.py` |
-| **Audit** | Every decision (input rejected, critic verdict, approval, save) logged with its trace ID | `audit.py`, `GET /audit` |
-| **Observability** | JSON logs with a trace ID per run; per-step timing and token usage; optional LangSmith tracing | `observability.py` |
+| **Guardrails** | Input validation; a step limit on each sub-agent's tool loop; critic with revision cap; a code-based output check the critic can't skip; web results wrapped as untrusted data with injection phrases removed; read-only tools for agents; human approval before saving | `agents/guardrails.py`, `agents/graph.py`, `agents/tools.py` |
+| **Audit** | Every decision (input rejected, critic verdict, approval, save) logged with its trace ID | `core/audit.py`, `GET /audit` |
+| **Observability** | JSON logs with a trace ID per run; per-step timing and token usage; optional LangSmith tracing | `core/observability.py` |
 | **Evaluation** | Fixed ticker dataset; scorers for recommendation, disclaimer, and grounding (do the report's numbers appear in the source data?); optional LLM judge; comparison against a baseline run | `evals/` |
-| **Resilience** | Retries with exponential backoff on data downloads; time-based cache | `resilience.py`, `tools.py` |
-| **Optimization** | Price history fetched once and shared by both agents; cheaper model for the critic; cost estimate per run | `tools.py`, `settings.py`, `service.py` |
-| **Serving** | REST API with an approval workflow; Streamlit UI with Approve/Reject | `api.py`, `playground.py` |
-| **Security** | API keys mapped to customers, so each customer only sees its own runs and context; admin-only audit and metrics; per-customer rate limit (token bucket); `Idempotency-Key` so a retried request never starts a second paid run | `security.py`, `api.py`, `store.py` |
-| **Versioned skills** | Every prompt is a registered, versioned skill (e.g. `writer@1.1.0`); runs record the versions they used; pin an old version to roll back without a code change | `skills.py`, `GET /skills` |
-| **Customer context** | Validated per-customer profile (risk tolerance, time horizon, notes), loaded once per run and read by the writer and critic | `context.py`, `/customers/{id}/context` |
-| **Persistence** | SQLite checkpointer, so a run paused for approval survives a restart; a run store records every run's status, trace ID, cost and latency | `store.py` |
-| **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `service.py` |
+| **Resilience** | Retries with exponential backoff on data downloads; time-based cache | `core/resilience.py`, `agents/tools.py` |
+| **Optimization** | Price history fetched once and shared by both agents; cheaper model for the critic; cost estimate per run | `agents/tools.py`, `core/settings.py`, `server/service.py` |
+| **Serving** | REST API with an approval workflow; Streamlit UI with Approve/Reject | `server/api.py`, `playground.py` |
+| **Security** | API keys mapped to customers, so each customer only sees its own runs and context; admin-only audit and metrics; per-customer rate limit (token bucket); `Idempotency-Key` so a retried request never starts a second paid run | `server/security.py`, `server/api.py`, `core/store.py` |
+| **Versioned skills** | Every prompt is a registered, versioned skill (e.g. `writer@1.1.0`); runs record the versions they used; pin an old version to roll back without a code change | `agents/skills.py`, `GET /skills` |
+| **Customer context** | Validated per-customer profile (risk tolerance, time horizon, notes), loaded once per run and read by the writer and critic | `agents/context.py`, `/customers/{id}/context` |
+| **Persistence** | SQLite checkpointer, so a run paused for approval survives a restart; a run store records every run's status, trace ID, cost and latency | `core/store.py` |
+| **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `server/service.py` |
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
-| **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading.py`, `graph.py`, `/customers/{id}/trading`, `/orders` |
+| **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
 | **Delivery** | 104 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
 ```
-graph.py          LangGraph workflow: state, nodes, routing
-tools.py          Data, indicator, search, formatting and memory tools
-guardrails.py     Input, untrusted-content and output checks
-security.py       API-key auth, tenant isolation, rate limiting
-service.py        Start (sync or async), pause, resume and inspect runs
-skills.py         Versioned skill registry (every prompt lives here)
-context.py        Per-customer context store
-trading.py        Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
-store.py          SQLite checkpointer and run store (status, cost, metrics)
-api.py            FastAPI REST API
-playground.py     Streamlit UI
-observability.py  Trace IDs, structured logs, usage and cost tracking
-audit.py          Append-only decision log
-resilience.py     Retries and caching
-settings.py       All configuration, from environment variables
-evals/            Dataset, scorers, evaluation runner and deployment gate
-tests/            Unit and integration tests
-docs/             System design
+agents/               The AI side
+  graph.py            LangGraph workflow: state, nodes, routing
+  tools.py            Data, indicator, search, formatting and memory tools
+  skills.py           Versioned skill registry (every prompt lives here)
+  guardrails.py       Input, untrusted-content and output checks
+  context.py          Per-customer context store
+trading/
+  orders.py           Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
+server/               Serving the system
+  api.py              FastAPI REST API
+  security.py         API-key auth, tenant isolation, rate limiting
+  service.py          Start (sync or async), pause, resume and inspect runs
+core/                 Shared platform pieces
+  settings.py         All configuration, from environment variables
+  store.py            SQLite checkpointer and run store (status, cost, metrics)
+  audit.py            Append-only decision log
+  observability.py    Trace IDs, structured logs, usage and cost tracking
+  resilience.py       Retries and caching
+evals/                Dataset, scorers, evaluation runner and deployment gate
+tests/                Unit and integration tests
+docs/                 System design
+playground.py         Streamlit UI
 requirements.txt      Runtime dependencies (what the Docker image installs)
 requirements-dev.txt  Runtime plus pytest and ruff
 pyproject.toml        pytest and ruff settings
@@ -111,7 +115,7 @@ cp .env.example .env          # then add your OPENAI_API_KEY
 pytest -v                     # 104 tests, no API key or broker needed
 ruff check .                  # lint (the same check CI runs)
 streamlit run playground.py   # UI with Approve/Reject
-uvicorn api:app --reload      # REST API, docs at http://127.0.0.1:8000/docs
+uvicorn server.api:app --reload      # REST API, docs at http://127.0.0.1:8000/docs
 python -m evals.run_evals --gate   # evaluation run over 10 tickers, then the deployment gate
 ```
 
@@ -150,7 +154,7 @@ Results are saved to `evals/results/`, and `--baseline <file>` compares a new ru
 
 ### Releasing a prompt or model change
 
-1. Register the change as a **new skill version** in `skills.py` (published versions are never edited).
+1. Register the change as a **new skill version** in `agents/skills.py` (published versions are never edited).
 2. Run `python -m evals.run_evals --gate --baseline <last good run>`. The **deployment gate** fails the release if completion, recommendation, disclaimer or grounding rates drop below `evals/thresholds.json`, or cost or latency go above it.
 3. After release, watch `GET /metrics` closely (**hypercare**). If failure or approval rates get worse, **roll back** by pinning the old version: `SKILL_VERSIONS=writer=1.0.0`.
 
