@@ -6,8 +6,8 @@ import pytest
 
 import trading
 from trading import (Account, AlpacaBroker, BrokerError, CustomerTradingProfile, FakeBroker,
-                     LiveTradingNotAllowed, Position, TradingConfig, make_broker, plan_order,
-                     pre_trade_checks)
+                     LiveTradingNotAllowed, Position, TradingConfig, TradingStore, make_broker,
+                     plan_order, pre_trade_checks)
 
 CONFIG = TradingConfig(enabled=True, mode="paper")
 PROFILE = CustomerTradingProfile(enabled=True, max_order_usd=500, max_position_pct=0.10, max_daily_usd=1000)
@@ -186,3 +186,55 @@ def test_live_mode_starts_only_when_every_safeguard_is_set(monkeypatch):
           alpaca_live_key_id="live", alpaca_live_secret="l")
     broker = make_broker(TradingConfig(enabled=True, mode="live", live_confirmed=True))
     assert broker.mode == "live"                          # built, but nothing has been sent anywhere
+
+
+
+# --- Saving profiles and orders (step 4) -------------------------------------------------
+
+def test_trading_is_off_for_a_customer_until_they_turn_it_on():
+    store = TradingStore()
+    assert store.get_profile("acme").enabled is False
+    store.set_profile("acme", CustomerTradingProfile(enabled=True, max_order_usd=300), CONFIG)
+    assert store.get_profile("acme").enabled is True and store.get_profile("acme").max_order_usd == 300
+
+
+def test_store_refuses_limits_above_the_system_ceiling():
+    with pytest.raises(ValueError):
+        TradingStore().set_profile("acme", CustomerTradingProfile(enabled=True, max_order_usd=10**6), CONFIG)
+
+
+def test_store_tracks_an_order_through_its_life():
+    store = TradingStore()
+    proposal = plan("Buy")[0]
+    store.record_order("run1", proposal, status="proposed")
+    store.update_order(proposal.client_order_id, status="filled", broker_order_id="b-1", filled_qty=4)
+    saved = store.get_order(proposal.client_order_id)
+    assert (saved["status"], saved["broker_order_id"], saved["run_id"]) == ("filled", "b-1", "run1")
+    assert store.orders_for("acme")[0]["client_order_id"] == proposal.client_order_id
+    assert store.orders_for("someone-else") == []
+
+
+def test_only_placed_orders_count_toward_the_daily_limit():
+    store = TradingStore()
+    proposed, blocked, filled = plan("Buy")[0], plan("Buy")[0], plan("Buy")[0]
+    store.record_order("r", proposed, status="proposed")
+    store.record_order("r", blocked, status="blocked")
+    store.record_order("r", filled, status="filled")
+    assert store.placed_today_usd("acme") == filled.estimated_value
+
+
+def test_recording_the_same_order_twice_keeps_one_copy():
+    store = TradingStore()
+    proposal = plan("Buy")[0]
+    store.record_order("r", proposal, status="proposed")
+    store.record_order("r", proposal, status="proposed")
+    assert len(store.orders_for("acme")) == 1
+
+
+def test_profiles_and_orders_survive_a_restart(tmp_path):
+    path = str(tmp_path / "trading.db")
+    store = TradingStore(path)
+    store.set_profile("acme", CustomerTradingProfile(enabled=True), CONFIG)
+    store.record_order("r", plan("Buy")[0], status="proposed")
+    reopened = TradingStore(path)
+    assert reopened.get_profile("acme").enabled and len(reopened.orders_for("acme")) == 1

@@ -17,9 +17,13 @@ OAuth, rather than sharing one account. Paper mode has none of these concerns.
 """
 from __future__ import annotations
 
+import json
 import math
+import sqlite3
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from typing import Protocol
 
 import httpx
@@ -341,3 +345,96 @@ def make_broker(config: TradingConfig) -> Broker:
             raise LiveTradingNotAllowed("Live trading is off: " + "; ".join(problems) + ".")
         return AlpacaBroker(settings.alpaca_live_key_id, settings.alpaca_live_secret, mode="live")
     raise ValueError(f"Unknown TRADING_MODE {config.mode!r} (use 'paper' or 'live').")
+
+
+# --- Saving profiles and orders -------------------------------------------------------
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class TradingStore:
+    """Customer trading profiles and every order (proposed, blocked, placed, filled, cancelled)."""
+
+    ORDER_COLUMNS = ("client_order_id", "run_id", "customer_id", "ticker", "side", "qty", "limit_price",
+                     "estimated_value", "mode", "status", "broker_order_id", "filled_qty",
+                     "filled_avg_price", "error", "created_at", "updated_at")
+    COUNTED = ("placed", "accepted", "new", "partially_filled", "filled")   # counts toward the daily limit
+
+    def __init__(self, path: str = ":memory:"):
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._lock = threading.Lock()
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS trading_profiles ("
+                "customer_id TEXT PRIMARY KEY, profile TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS orders ("
+                "client_order_id TEXT PRIMARY KEY, run_id TEXT, customer_id TEXT, ticker TEXT, side TEXT, "
+                "qty INTEGER, limit_price REAL, estimated_value REAL, mode TEXT, status TEXT, "
+                "broker_order_id TEXT, filled_qty REAL, filled_avg_price REAL, error TEXT, "
+                "created_at TEXT, updated_at TEXT)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS orders_customer ON orders (customer_id, created_at)")
+            self._conn.commit()
+
+    # Profiles
+    def get_profile(self, customer_id: str) -> CustomerTradingProfile:
+        with self._lock:
+            row = self._conn.execute("SELECT profile FROM trading_profiles WHERE customer_id = ?",
+                                     (customer_id,)).fetchone()
+        return CustomerTradingProfile(**json.loads(row[0])) if row else CustomerTradingProfile()
+
+    def set_profile(self, customer_id: str, profile: CustomerTradingProfile,
+                    config: TradingConfig) -> CustomerTradingProfile:
+        profile.validate(config)
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO trading_profiles (customer_id, profile, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(customer_id) DO UPDATE SET profile = excluded.profile, updated_at = excluded.updated_at",
+                (customer_id, json.dumps(asdict(profile)), _now()))
+            self._conn.commit()
+        return profile
+
+    # Orders
+    def record_order(self, run_id: str, proposal: OrderProposal, status: str, error: str | None = None) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO orders (client_order_id, run_id, customer_id, ticker, side, qty, "
+                "limit_price, estimated_value, mode, status, error, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (proposal.client_order_id, run_id, proposal.customer_id, proposal.ticker, proposal.side,
+                 proposal.qty, proposal.limit_price, proposal.estimated_value, proposal.mode, status,
+                 error, _now(), _now()))
+            self._conn.commit()
+
+    def update_order(self, client_order_id: str, **fields) -> None:
+        fields = {k: v for k, v in fields.items() if k in self.ORDER_COLUMNS}   # only known columns
+        if not fields:
+            return
+        assignments = ", ".join(f"{k} = ?" for k in fields) + ", updated_at = ?"
+        with self._lock:
+            self._conn.execute(f"UPDATE orders SET {assignments} WHERE client_order_id = ?",
+                               (*fields.values(), _now(), client_order_id))
+            self._conn.commit()
+
+    def get_order(self, client_order_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(f"SELECT {', '.join(self.ORDER_COLUMNS)} FROM orders "
+                                     "WHERE client_order_id = ?", (client_order_id,)).fetchone()
+        return dict(zip(self.ORDER_COLUMNS, row)) if row else None
+
+    def orders_for(self, customer_id: str, limit: int = 50) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(f"SELECT {', '.join(self.ORDER_COLUMNS)} FROM orders "
+                                      "WHERE customer_id = ? ORDER BY created_at DESC LIMIT ?",
+                                      (customer_id, limit)).fetchall()
+        return [dict(zip(self.ORDER_COLUMNS, r)) for r in rows]
+
+    def placed_today_usd(self, customer_id: str) -> float:
+        today = datetime.now(timezone.utc).date().isoformat()
+        marks = ",".join("?" for _ in self.COUNTED)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COALESCE(SUM(estimated_value), 0) FROM orders WHERE customer_id = ? "
+                f"AND created_at >= ? AND status IN ({marks})", (customer_id, today, *self.COUNTED)).fetchone()
+        return float(row[0])
