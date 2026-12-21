@@ -15,3 +15,4 @@ ddgs>=9.16.1
 fastapi>=0.168.1
 uvicorn>=0.57.0
 httpx>=0.29.0
+mcp>=2.3.0
