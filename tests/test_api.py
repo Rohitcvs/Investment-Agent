@@ -45,12 +45,13 @@ def _fake_price_loader(calls):
     return loader
 
 
-def risk_client(make_graph, calls):
-    from server.security import ApiKeyAuth
+def risk_client(make_graph, calls, rate_limiter=None):
+    from server.security import ApiKeyAuth, RateLimiter
 
-    graph, _, _, audit = make_graph(["APPROVED"], ["Draft"])
-    auth = ApiKeyAuth({"key-acme": "acme"}, {"key-admin"})
-    return TestClient(create_app(AnalysisService(graph), audit, auth=auth, price_loader=_fake_price_loader(calls)))
+    graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy."] * 3)
+    auth = ApiKeyAuth({"key-acme": "acme", "key-globex": "globex"}, {"key-admin"})
+    return TestClient(create_app(AnalysisService(graph), audit, auth=auth, price_loader=_fake_price_loader(calls),
+                                 rate_limiter=rate_limiter or RateLimiter(0)))
 
 
 def test_risk_var_endpoint_returns_every_method(make_graph):
@@ -88,3 +89,25 @@ def test_risk_var_endpoint_defaults_and_validation(make_graph):
     for params in [{"tickers": "SPY", "confidence": 1.5}, {"tickers": "SPY", "method": "garch"},
                    {"tickers": "SPY", "horizon": 0}]:
         assert client.get("/risk/var", params=params, headers=key).status_code == 422, params
+
+
+def test_risk_var_endpoint_is_rate_limited_per_customer(make_graph):
+    from server.security import RateLimiter
+
+    now = [0.0]
+    calls = []
+    client = risk_client(make_graph, calls, rate_limiter=RateLimiter(per_minute=2, clock=lambda: now[0]))
+    acme, globex = {"X-API-Key": "key-acme"}, {"X-API-Key": "key-globex"}
+    params = {"tickers": "SPY", "method": "historical"}
+
+    assert client.get("/risk/var", params=params, headers=acme).status_code == 200
+    assert client.get("/risk/var", params=params, headers=acme).status_code == 200
+    blocked = client.get("/risk/var", params=params, headers=acme)
+    assert blocked.status_code == 429 and int(blocked.headers["Retry-After"]) >= 1
+    assert len(calls) == 2                                                     # no download for a blocked call
+
+    assert client.get("/risk/var", params=params, headers=globex).status_code == 200   # each customer has its own
+    assert client.post("/reports", json={"ticker": "AAPL"}, headers=acme).status_code == 200  # analyses unaffected
+
+    now[0] += 30                                                               # one token refills in 30 s
+    assert client.get("/risk/var", params=params, headers=acme).status_code == 200

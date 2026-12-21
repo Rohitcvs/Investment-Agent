@@ -98,6 +98,13 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
         if not principal.can_access(owner):
             raise HTTPException(status_code=404, detail="Run not found.")
 
+    def enforce_rate_limit(key: str, message: str) -> None:
+        """429 with a Retry-After header when this caller's bucket is empty."""
+        allowed, retry_after = rate_limiter.allow(key)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=message,
+                                headers={"Retry-After": str(max(1, round(retry_after)))})
+
     @app.get("/health")
     def health():
         return {"status": "ok", "require_approval": settings.require_approval, "auth_enabled": auth.enabled,
@@ -114,10 +121,7 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
         ok, message = validate_ticker(req.ticker)
         if not ok:  # fail fast with a clear 400 instead of starting a run
             raise HTTPException(status_code=400, detail=message)
-        allowed, retry_after = rate_limiter.allow(customer_id)
-        if not allowed:
-            raise HTTPException(status_code=429, detail="Too many analyses started. Try again shortly.",
-                                headers={"Retry-After": str(max(1, round(retry_after)))})
+        enforce_rate_limit(customer_id, "Too many analyses started. Try again shortly.")
         if async_mode:
             response.status_code = 202  # accepted: poll GET /reports/{run_id} for the result
             return service.submit(req.ticker, customer_id, idempotency_key=idempotency_key)
@@ -226,7 +230,7 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
         method: Literal["all", "historical", "parametric", "monte_carlo"] = "all",
         portfolio_value: float = Query(1_000_000, gt=0),
         period: Literal["1y", "2y", "5y"] = "1y",
-        _: Principal = Depends(caller),
+        principal: Principal = Depends(caller),
     ):
         from core.market_data import get_price_history
         from risk.returns import load_prices, log_returns
@@ -245,6 +249,10 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
                  else [1 / len(symbols)] * len(symbols))
         except ValueError:
             raise HTTPException(status_code=400, detail="Weights must be comma-separated numbers.")
+        # Same per-customer limit as POST /reports, in its own bucket: each call can download
+        # up to 20 tickers, but price queries shouldn't use up a customer's analysis budget.
+        enforce_rate_limit(f"risk:{principal.customer_id or 'default'}",
+                           "Too many risk requests. Try again shortly.")
         try:
             prices = load_prices(symbols, period, loader=price_loader or get_price_history)
         except ValueError as exc:

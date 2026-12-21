@@ -75,7 +75,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
 | **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
-| **Delivery** | 129 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Delivery** | 130 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -120,7 +120,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 129 tests, no API key or broker needed
+pytest -v                             # 130 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
@@ -146,7 +146,7 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `POST /reports/{run_id}/decision` `{"approved": true}` | Approve or reject the draft |
 | `GET /reports/{run_id}` | Status, report, and metrics (time, tokens, estimated cost) |
 | `GET /audit?ticker=AAPL` | Every decision made for a ticker (admin) |
-| `GET /risk/var?tickers=SPY,AAPL,MSFT&weights=0.4,0.3,0.3` | VaR and Expected Shortfall for a portfolio; optional `confidence` (0.95), `horizon` days (1), `method` (`all`, `historical`, `parametric`, `monte_carlo`), `portfolio_value` (1,000,000), `period` (`1y`, `2y`, `5y`). Needs an API key |
+| `GET /risk/var?tickers=SPY,AAPL,MSFT&weights=0.4,0.3,0.3` | VaR and Expected Shortfall for a portfolio; optional `confidence` (0.95), `horizon` days (1), `method` (`all`, `historical`, `parametric`, `monte_carlo`), `portfolio_value` (1,000,000), `period` (`1y`, `2y`, `5y`). Needs an API key; rate limited per customer |
 | `GET /skills` | Every registered skill and version |
 | `GET /metrics?hours=24` | Recent runs: counts by status, failure rate, approval rate, latency, cost (admin) |
 | `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits, never above the system's (`GET` reads them) |
