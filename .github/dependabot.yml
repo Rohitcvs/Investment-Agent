@@ -8,6 +8,11 @@ updates:
     groups:
       python-dependencies:
         patterns: ["*"]
+    ignore:
+      # pandas-ta pulls in numba, which requires numpy<2.3, so newer numpy can't install yet.
+      # Remove this once numba supports numpy 2.3+.
+      - dependency-name: "numpy"
+        versions: [">=2.3"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
