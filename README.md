@@ -64,8 +64,8 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Audit** | Every decision (input rejected, critic verdict, approval, save) logged with its trace ID | `core/audit.py`, `GET /audit` |
 | **Observability** | JSON logs with a trace ID per run; per-step timing and token usage; optional LangSmith tracing | `core/observability.py` |
 | **Evaluation** | Fixed ticker dataset; scorers for recommendation, disclaimer, and grounding (do the report's numbers appear in the source data?); optional LLM judge; comparison against a baseline run | `evals/` |
-| **Resilience** | Retries with exponential backoff on data downloads; time-based cache | `core/resilience.py`, `agents/tools.py` |
-| **Optimization** | Price history fetched once and shared by both agents; cheaper model for the critic; cost estimate per run | `agents/tools.py`, `core/settings.py`, `server/service.py` |
+| **Resilience** | Retries with exponential backoff on data downloads; time-based cache | `core/resilience.py`, `core/market_data.py` |
+| **Optimization** | Price history fetched once and shared by the agents' tools and `risk/`; cheaper model for the critic; cost estimate per run | `core/market_data.py`, `core/settings.py`, `server/service.py` |
 | **Serving** | REST API with an approval workflow; Streamlit UI with Approve/Reject | `server/api.py`, `playground.py` |
 | **Security** | API keys mapped to customers, so each customer only sees its own runs and context; admin-only audit and metrics; per-customer rate limit (token bucket); `Idempotency-Key` so a retried request never starts a second paid run | `server/security.py`, `server/api.py`, `core/store.py` |
 | **Versioned skills** | Every prompt is a registered, versioned skill (e.g. `writer@1.1.0`); runs record the versions they used; pin an old version to roll back without a code change | `agents/skills.py`, `GET /skills` |
@@ -74,7 +74,8 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `server/service.py` |
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
-| **Delivery** | 108 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
+| **Delivery** | 129 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -87,12 +88,18 @@ agents/               The AI side
   context.py          Per-customer context store
 trading/
   orders.py           Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
+risk/                 Market-risk analytics (NumPy, pandas, SciPy; no LLM)
+  returns.py          Prices to daily log returns to portfolio returns
+  var.py              Historical, parametric and Monte Carlo VaR, and Expected Shortfall
+  backtest.py         Rolling VaR backtest and Kupiec's proportion-of-failures test
+  greeks.py           Black-Scholes price, delta, gamma, vega, theta, rho
 server/               Serving the system
   api.py              FastAPI REST API
   security.py         API-key auth, tenant isolation, rate limiting
   service.py          Start (sync or async), pause, resume and inspect runs
 core/                 Shared platform pieces
   settings.py         All configuration, from environment variables
+  market_data.py      Cached, retried Yahoo Finance price history (shared by tools and risk/)
   store.py            SQLite checkpointer and run store (status, cost, metrics)
   audit.py            Append-only decision log
   observability.py    Trace IDs, structured logs, usage and cost tracking
@@ -113,7 +120,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 108 tests, no API key or broker needed
+pytest -v                             # 129 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
@@ -139,6 +146,7 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `POST /reports/{run_id}/decision` `{"approved": true}` | Approve or reject the draft |
 | `GET /reports/{run_id}` | Status, report, and metrics (time, tokens, estimated cost) |
 | `GET /audit?ticker=AAPL` | Every decision made for a ticker (admin) |
+| `GET /risk/var?tickers=SPY,AAPL,MSFT&weights=0.4,0.3,0.3` | VaR and Expected Shortfall for a portfolio; optional `confidence` (0.95), `horizon` days (1), `method` (`all`, `historical`, `parametric`, `monte_carlo`), `portfolio_value` (1,000,000), `period` (`1y`, `2y`, `5y`). Needs an API key |
 | `GET /skills` | Every registered skill and version |
 | `GET /metrics?hours=24` | Recent runs: counts by status, failure rate, approval rate, latency, cost (admin) |
 | `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits, never above the system's (`GET` reads them) |
@@ -148,6 +156,50 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `GET /health` | Status, configured models, and trading mode |
 
 With trading on, a run pauses a second time with status `awaiting_order_approval` and a plain-English question (for example "Place this PAPER order: buy 4 AAPL at a limit of $100.50?"). Approve or reject it with the same `POST /reports/{run_id}/decision`.
+
+## Risk analytics
+
+The `risk/` package measures how much a portfolio could lose. It's plain NumPy, pandas and SciPy, with no LLM involved, and it loads prices through the same cached Yahoo Finance loader the agents use.
+
+**Value at Risk (VaR)** answers "what loss won't we exceed on 95% (or 99%) of days?" A 1-day 95% VaR of 2% means a loss of 2% or more on about 1 day in 20. **Expected Shortfall (ES)** is the average loss on those worst days, the part VaR says nothing about, so ES is always at least VaR. Both are reported as positive numbers, in percent and in dollars.
+
+| Method | How it works | Main assumption |
+|---|---|---|
+| **Historical simulation** | Replays the portfolio's actual past daily returns and takes the 5th-worst percentile | The future looks like the window it saw; it can't see a loss that never happened |
+| **Parametric** (variance-covariance) | VaR = z × portfolio volatility − mean, from the assets' mean returns and covariance matrix | Returns are **normal**, so fat tails (crashes) are understated |
+| **Monte Carlo** | Simulates 10,000 days of correlated returns (Cholesky factor of the covariance matrix, fixed seed) and takes the percentile of the simulated losses | Also normal here, so it lands close to the parametric answer; its strength is portfolios that aren't linear, such as options |
+
+Assumptions to keep in mind:
+
+- **Square-root-of-time.** Every method computes a 1-day figure and scales it by √horizon (10-day VaR ≈ 3.16 × 1-day VaR). That assumes days are independent with constant volatility, which is a simplification: volatility clusters.
+- **Constant weights.** Portfolio returns are the weighted sum of the assets' simple returns each day (daily rebalancing).
+- **Black-Scholes** (`risk/greeks.py`) assumes constant volatility and interest rates and European exercise. Vega and rho are per 1.00 change (divide by 100 for per percentage point), theta is per year (divide by 365 for per day).
+
+**Backtest.** `backtest_var` checks historical VaR the way a risk desk would. Each day it estimates VaR from the previous 250 days, then counts an *exception* if that day's loss was bigger. A 95% VaR should be broken on about 5% of days. **Kupiec's test** turns the count into a p-value: below 0.05 means the exception rate is too far from the expected one to be luck, and the model is rejected.
+
+```python
+from risk import backtest_var, compute_var, load_prices, log_returns, portfolio_returns
+
+returns = log_returns(load_prices(["SPY", "AAPL", "MSFT"], period="2y"))
+weights = [1 / 3, 1 / 3, 1 / 3]
+for r in compute_var(returns, weights, confidences=(0.95, 0.99), horizon_days=1, portfolio_value=1_000_000):
+    print(r.method, r.confidence, f"VaR ${r.var_usd:,.0f}", f"ES ${r.es_usd:,.0f}")
+print(backtest_var(portfolio_returns(returns, weights), window=250, confidence=0.95))
+```
+
+Or over the API: `GET /risk/var?tickers=SPY,AAPL,MSFT&confidence=0.99&horizon=10&period=2y`.
+
+**Example on real data:** SPY, AAPL and MSFT, equal-weighted, $1,000,000, daily prices from 2024-12-19 to 2026-12-18 (500 daily returns; run on 2026-12-20):
+
+| 1-day | VaR 95% | ES 95% | VaR 99% | ES 99% |
+|---|---|---|---|---|
+| Historical | 1.85% ($18,530) | 2.80% ($28,005) | 3.19% ($31,897) | 4.32% ($43,220) |
+| Parametric | 2.10% ($20,960) | 2.64% ($26,422) | 2.99% ($29,867) | 3.43% ($34,296) |
+| Monte Carlo | 2.09% ($20,874) | 2.59% ($25,863) | 2.86% ($28,595) | 3.27% ($32,653) |
+
+The normal-based methods put the 95% VaR a little higher than history does. They understate the tail, though: historical 99% VaR and every historical ES are larger, the signature of fat tails. Backtest over the last 250 days: at 95%, **16 exceptions against 12.5 expected** (6.4%), Kupiec p-value 0.33; at 99%, **3 against 2.5** (1.2%), p-value 0.76. Neither is rejected. Numbers change as new prices arrive.
+
+The technical agent also has a `Risk_Metrics_Calculator` tool (1-day 95% historical VaR and ES on a $10,000 position), and the writer adds a two- or three-sentence "Risk" section when those figures are present (`technical@1.1.0`, `writer@1.2.0`).
 
 ## Evaluation
 

@@ -47,6 +47,7 @@ from agents.tools import (
     EconomicResearcherTool,
     FinancialReportFormatter,
     MemoryTool,
+    RiskMetricsTool,
     StockDataTool,
     TechnicalIndicatorTool,
     strip_report_wrapper,
@@ -147,7 +148,7 @@ def build_graph(
     )
     technical_agent = create_agent(
         technical_llm,
-        technical_tools if technical_tools is not None else [TechnicalIndicatorTool()],
+        technical_tools if technical_tools is not None else [TechnicalIndicatorTool(), RiskMetricsTool()],
         system_prompt=skills["technical"].prompt,
     )
 

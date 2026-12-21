@@ -4,6 +4,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from agents import tools
+from core import market_data
 from core.observability import estimate_cost
 from core.resilience import TTLCache, with_retry
 from server.service import AnalysisService
@@ -75,8 +76,8 @@ def test_both_price_tools_share_one_download(monkeypatch):
     df = pd.DataFrame({"Open": [1.0, 2.0], "High": [1.5, 2.5], "Low": [0.5, 1.5],
                        "Close": [1.2, 2.2], "Volume": [100, 200]},
                       index=pd.to_datetime(["2026-01-02", "2026-01-03"]))
-    monkeypatch.setattr(tools, "_download_history", lambda t: downloads.append(t) or df)
-    tools._history_cache.clear()
+    monkeypatch.setattr(market_data, "_download_history", lambda t, period="1y": downloads.append(t) or df)
+    market_data._history_cache.clear()
 
     tools.StockDataTool().invoke({"ticker": "AAPL"})
     tools.get_price_history("AAPL")

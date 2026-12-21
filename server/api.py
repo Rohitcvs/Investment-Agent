@@ -13,6 +13,7 @@ Flow:
   GET  /orders                      the caller's orders (proposed, blocked, placed, filled, cancelled)
   GET  /orders/{client_order_id}    one order, refreshed from the broker
   POST /orders/{client_order_id}/cancel   cancel an order that hasn't filled
+  GET  /risk/var                    Value at Risk and Expected Shortfall for a portfolio (see risk/)
   GET  /audit                       every decision the system made (admin only)
   GET  /skills                      every registered skill and version
   GET  /metrics                     health of recent runs (admin only)
@@ -26,7 +27,9 @@ Orders: when a customer has trading on, an approved report leads to a proposed o
 run pauses with status "awaiting_order_approval". Approve or reject it with the same
 POST /reports/{run_id}/decision. Paper trading by default (see trading.py).
 """
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from typing import Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from agents.context import CustomerContextStore
@@ -65,7 +68,8 @@ class CustomerContext(BaseModel):
 def create_app(service, audit: AuditLog, context_store: CustomerContextStore | None = None,
                auth: ApiKeyAuth | None = None, rate_limiter: RateLimiter | None = None,
                trading_store: TradingStore | None = None, trading_config: TradingConfig | None = None,
-               broker_for=None) -> FastAPI:
+               broker_for=None, price_loader=None) -> FastAPI:
+    """price_loader(ticker, period) -> OHLCV DataFrame; defaults to the cached Yahoo Finance loader."""
     app = FastAPI(title="Investment Agent API")
     trading_store = trading_store or TradingStore()
     trading_config = trading_config or TradingConfig.from_settings()
@@ -212,6 +216,54 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
         audit.record("order_canceled", ticker=order["ticker"], customer_id=order["customer_id"],
                      client_order_id=client_order_id)
         return trading_store.get_order(client_order_id)
+
+    @app.get("/risk/var")
+    def risk_var(
+        tickers: str = Query(..., description="Comma-separated tickers, e.g. SPY,AAPL,MSFT"),
+        weights: str | None = Query(None, description="Comma-separated weights adding up to 1; equal if omitted"),
+        confidence: float = Query(0.95, ge=0.5, lt=1),
+        horizon: int = Query(1, ge=1, le=250, description="Days; 1-day VaR is scaled by sqrt(horizon)"),
+        method: Literal["all", "historical", "parametric", "monte_carlo"] = "all",
+        portfolio_value: float = Query(1_000_000, gt=0),
+        period: Literal["1y", "2y", "5y"] = "1y",
+        _: Principal = Depends(caller),
+    ):
+        from core.market_data import get_price_history
+        from risk.returns import load_prices, log_returns
+        from risk.var import METHODS, compute_var
+
+        symbols = []
+        for raw in tickers.split(","):
+            ok, result = validate_ticker(raw)
+            if not ok:
+                raise HTTPException(status_code=400, detail=result)
+            symbols.append(result)
+        if not 1 <= len(symbols) <= 20 or len(set(symbols)) != len(symbols):
+            raise HTTPException(status_code=400, detail="Give between 1 and 20 different tickers.")
+        try:
+            w = ([float(x) for x in weights.split(",")] if weights
+                 else [1 / len(symbols)] * len(symbols))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Weights must be comma-separated numbers.")
+        try:
+            prices = load_prices(symbols, period, loader=price_loader or get_price_history)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            raise HTTPException(status_code=502, detail="Could not load price data. Try again shortly.")
+        try:
+            results = compute_var(log_returns(prices), w, confidences=[confidence], horizon_days=horizon,
+                                  methods=METHODS if method == "all" else [method],
+                                  portfolio_value=portfolio_value)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {
+            "tickers": symbols, "weights": w, "period": period,
+            "start": str(prices.index[0].date()), "end": str(prices.index[-1].date()),
+            "assumptions": ("1-day figures scaled by sqrt(horizon); parametric assumes normal returns; "
+                            "Monte Carlo draws 10,000 correlated normal paths (seed 42)."),
+            "results": [r.to_dict() for r in results],
+        }
 
     @app.get("/audit")
     def audit_log(ticker: str | None = None, limit: int = 100, _: Principal = Depends(admin_only)):
