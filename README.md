@@ -7,7 +7,7 @@
 
 A stock analysis system where specialized AI agents research a company, analyze its price trends, write a Buy/Hold/Sell report, review each other's work, and wait for a person's approval before anything is saved. Customers can also turn on order placement: the approved recommendation becomes a proposed order that is checked against their limits and only placed after they approve it, in paper (simulated) trading by default. Built with LangGraph.
 
-It started as a prototype. This version hardens it into something closer to a production agent system: guardrails, human approval, an audit trail, observability, evaluations, retries and caching, a secured REST API, and CI. The full system design (architecture, data model, failure modes, scaling path) is in [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
+It started as a prototype. This version hardens it into something closer to a production agent system: guardrails, human approval, an audit trail, observability, evaluations, retries and caching, a secured REST API, an MCP server for AI assistants, and CI. The full system design (architecture, data model, failure modes, scaling path) is in [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md).
 
 > A learning project. Reports are not investment advice.
 
@@ -75,7 +75,8 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
 | **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
-| **Delivery** | 130 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **MCP server** | Lets Claude Desktop or Claude Code use the system as tools: start analyses, read reports and orders, calculate portfolio risk. A thin client over the REST API, so auth, tenant isolation and rate limits still apply; deliberately no tool can approve or place anything | `mcp_server/server.py`, [docs/MCP.md](docs/MCP.md) |
+| **Delivery** | 144 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -97,6 +98,8 @@ server/               Serving the system
   api.py              FastAPI REST API
   security.py         API-key auth, tenant isolation, rate limiting
   service.py          Start (sync or async), pause, resume and inspect runs
+mcp_server/
+  server.py           MCP server: the API's features as tools for AI assistants
 core/                 Shared platform pieces
   settings.py         All configuration, from environment variables
   market_data.py      Cached, retried Yahoo Finance price history (shared by tools and risk/)
@@ -106,7 +109,7 @@ core/                 Shared platform pieces
   resilience.py       Retries and caching
 evals/                Dataset, scorers, evaluation runner and deployment gate
 tests/                Unit and integration tests
-docs/                 System design
+docs/                 System design and MCP setup
 playground.py         Streamlit UI
 requirements.txt      Runtime dependencies (what the Docker image installs)
 requirements-dev.txt  Runtime plus pytest and ruff
@@ -120,11 +123,12 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 130 tests, no API key or broker needed
+pytest -v                             # 144 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
 python -m evals.run_evals --gate      # evaluation run over 10 tickers, then the deployment gate
+python -m mcp_server.server           # MCP server for Claude Desktop/Code (see docs/MCP.md)
 ```
 
 Or run the API in Docker:
