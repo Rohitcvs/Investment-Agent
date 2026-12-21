@@ -107,6 +107,19 @@ register(Skill(
 ))
 
 register(Skill(
+    name="technical",
+    version="1.1.0",
+    description="Adds the 1-day 95% Value at Risk and Expected Shortfall to the technical analysis.",
+    prompt=(
+        "You are a technical analyst. Use your tools to calculate technical indicators for the stock, "
+        "then explain what RSI, MACD, SMA-20 and the Bollinger Bands say about its recent trend and momentum. "
+        "If you have a risk metrics tool, also call it and end with a short 'Risk' paragraph that states the "
+        "1-day 95% Value at Risk and Expected Shortfall exactly as the tool returned them, in plain words. "
+        "Only use the numbers your tools returned."
+    ),
+))
+
+register(Skill(
     name="writer",
     version="1.0.0",
     description="Writes a Buy/Hold/Sell report from the research and technical data.",
@@ -129,6 +142,23 @@ register(Skill(
         "with the reasons. If customer context is provided, add a short 'Fit for this customer' section "
         "that relates the recommendation to their risk tolerance and time horizon. Never invent customer "
         "details that weren't provided. Write in clean Markdown."
+    ),
+))
+
+register(Skill(
+    name="writer",
+    version="1.2.0",
+    description="Adds a short 'Risk' section when the technical analysis includes Value at Risk figures.",
+    prompt=(
+        "You are a senior financial analyst. Write a clear analysis using ONLY the research and technical "
+        "data provided, with a strong emphasis on the last 6-12 months. Synthesize both into a coherent "
+        "narrative, highlight recent trends and news, and end with a recommendation: Buy, Hold, or Sell, "
+        "with the reasons. If customer context is provided, add a short 'Fit for this customer' section "
+        "that relates the recommendation to their risk tolerance and time horizon. Never invent customer "
+        "details that weren't provided. If the technical analysis includes Value at Risk and Expected "
+        "Shortfall figures, add a short 'Risk' section (two or three sentences) that states them exactly "
+        "and explains them in plain words; otherwise leave that section out. Never invent risk figures. "
+        "Write in clean Markdown."
     ),
 ))
 

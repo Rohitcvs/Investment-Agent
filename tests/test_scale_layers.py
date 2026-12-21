@@ -19,7 +19,7 @@ CONFIG = {"configurable": {"thread_id": "test"}}
 # --- Versioned skills ---------------------------------------------------------
 
 def test_registry_returns_latest_version_unless_pinned():
-    assert get_skill("writer", pins={}).version == "1.1.0"
+    assert get_skill("writer", pins={}).version == "1.2.0"
     assert get_skill("writer", pins={"writer": "1.0.0"}).version == "1.0.0"   # rollback by pinning
     assert get_skill("writer", version="1.0.0", pins={}).version == "1.0.0"
     with pytest.raises(KeyError):
