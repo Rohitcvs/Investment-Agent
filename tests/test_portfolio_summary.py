@@ -42,6 +42,13 @@ def test_template_contains_the_key_numbers():
     assert "trimming T0 from 60% to" in text
 
 
+
+def test_template_names_the_measure_that_is_over_the_limit():
+    review = concentrated_review()
+    assert review.volatility_status != "within"
+    assert (f"which would lower its volatility to about {pct(review.target_volatility_pct)} and the daily "
+            f"Value at Risk to about {pct(review.target_var_pct)}") in client_summary(review)
+
 def test_template_is_short_plain_and_ends_with_the_disclaimer():
     text = client_summary(concentrated_review())
     assert 5 <= len(sentences(text)) <= 8

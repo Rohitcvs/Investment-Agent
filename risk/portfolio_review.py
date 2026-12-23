@@ -453,8 +453,13 @@ def _suggestion_sentence(review: PortfolioReview) -> str:
         steps.append(f"keeping {_pct(cash.target_weight_pct)} in cash or short-term bonds")
     if any(s.action == "diversify" for s in review.suggestions):
         steps.append("adding more holdings so no single one has to be so large")
-    effect = ""
+    # Say what the change achieves, leading with whichever measure is over the client's limit.
+    effects = []
+    if (review.volatility_status != "within" and review.target_volatility_pct is not None
+            and review.target_volatility_pct < review.volatility_pct):
+        effects.append(f"its volatility to about {_pct(review.target_volatility_pct)}")
     if review.target_var_pct is not None and review.target_var_pct < review.var_pct:
-        effect = f", which would lower the daily Value at Risk to about {_pct(review.target_var_pct)}"
+        effects.append(f"the daily Value at Risk to about {_pct(review.target_var_pct)}")
+    effect = f", which would lower {_join(effects)}" if effects else ""
     lead = "To bring it in line" if review.risk_status != "within" else "To spread the risk more evenly"
     return f"{lead}, we'd suggest {_join(steps)}{effect}."
