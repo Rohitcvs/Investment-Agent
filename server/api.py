@@ -357,6 +357,7 @@ def _default_app() -> FastAPI:
     from langchain_openai import ChatOpenAI
 
     from agents.graph import build_graph
+    from agents.report_index import ReportIndex
     from core.store import RunStore, sqlite_checkpointer
     from server.service import AnalysisService
 
@@ -387,6 +388,7 @@ def _default_app() -> FastAPI:
         trading_config=trading_config,
         trading_store=trading_store,
         broker_for=broker_for,
+        report_index=ReportIndex.from_settings(),  # None when RAG_ENABLED=false
     )
     service = AnalysisService(graph, runs=RunStore(settings.database_file))
     return create_app(service, audit, context_store, trading_store=trading_store,

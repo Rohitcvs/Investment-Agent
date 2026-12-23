@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from agents.tools import strip_report_wrapper
+from core.observability import log_event
 from core.settings import settings
 
 Embed = Callable[[list[str]], list[list[float]]]
@@ -146,10 +147,17 @@ class ReportIndex:
 
     @classmethod
     def from_settings(cls) -> "ReportIndex | None":
-        """The app's index, or None when RAG_ENABLED is false (the workflow then runs without memory)."""
+        """The app's index, or None when RAG_ENABLED is false (the workflow then runs without memory).
+
+        Also None, with a logged error, if the index can't be opened: the app must still start.
+        """
         if not settings.rag_enabled:
             return None
-        return cls(path=settings.vector_dir, embed=openai_embedding, top_k=settings.rag_top_k)
+        try:
+            return cls(path=settings.vector_dir, embed=openai_embedding, top_k=settings.rag_top_k)
+        except Exception as exc:  # noqa: BLE001
+            log_event("report_index_unavailable", path=settings.vector_dir, error=repr(exc))
+            return None
 
     def count(self) -> int:
         """Number of chunks stored."""

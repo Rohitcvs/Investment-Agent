@@ -2,9 +2,9 @@
 Multi-agent investment analysis workflow, built with LangGraph.
 
     START ─► validate ─┬─► research ──┐
-              │        └─► technical ─┴─► writer ─► critic ─(approved / cap)─► approval ─(yes)─► memory ─┐
-              │                             ▲          │                          │                       │
-           (invalid)                        └──────────┘                        (no)                      │
+              │        └─► technical ─┴─► recall ─► writer ─► critic ─(approved / cap)─► approval ─(yes)─► memory ─┐
+              │                                        ▲          │                          │                       │
+           (invalid)                                   └──────────┘                        (no)                      │
               ▼                            (revise)                               ▼                       │
              END                                                                 END                      │
                                                                                                           │
@@ -25,11 +25,16 @@ Layers covered:
 - Skills: every prompt comes from a versioned skill (skills.py), and each run
   records which versions it used.
 - Customer context: loaded once in `validate`, then read by the writer and critic.
+- Memory of past reports (RAG, report_index.py): `recall` finds this customer's related
+  approved reports and gives them to the writer as background. Reports are indexed in
+  `memory`, which only runs after approval. If the index is off or fails, the run goes on
+  without it.
 - Trading (trading.py): plain code, not an LLM, turns an approved report into an order,
   checks it against the customer's limits, waits for the customer's approval, and
   checks again right before placing it. Paper mode by default; off unless turned on.
 """
 import operator
+import uuid
 from typing import Annotated, Optional, TypedDict
 
 from langchain.agents import create_agent
@@ -42,6 +47,7 @@ from langgraph.types import interrupt
 
 from agents.context import CustomerContextStore, context_as_prompt
 from agents.guardrails import check_report, extract_recommendation, validate_ticker
+from agents.report_index import ReportIndex, related_reports_as_prompt
 from agents.skills import get_skill
 from agents.tools import (
     EconomicResearcherTool,
@@ -68,6 +74,7 @@ class AgentState(TypedDict):
     error: Optional[str]
     research_data: Optional[str]
     technical_analysis: Optional[str]
+    related_reports: Optional[str]    # this customer's related approved reports, formatted for the writer
     draft_report: Optional[str]
     criticism: Optional[str]
     final_report: Optional[str]
@@ -108,6 +115,7 @@ def build_graph(
     trading_config: TradingConfig | None = None,
     trading_store: TradingStore | None = None,
     broker_for=None,
+    report_index: ReportIndex | None = None,
 ):
     """Build the workflow. Every dependency can be swapped, which is how the tests run without real APIs."""
     memory = memory or MemoryTool(file_path=settings.memory_file)
@@ -194,11 +202,30 @@ def build_graph(
         return {"technical_analysis": out["summary"], "log": [f"technical: used {out['tools']}"],
                 "_messages": out["messages"]}
 
+    @traced_node("recall")
+    def recall_node(state: AgentState) -> dict:
+        """Find this customer's related approved reports. Never fails the run."""
+        if report_index is None:
+            return {"related_reports": None, "log": ["recall: off"]}
+        customer_id = state.get("customer_id", "default")
+        query = f"{state['ticker']}\n{state.get('research_data') or ''}\n{state.get('technical_analysis') or ''}"
+        try:
+            hits = report_index.search(query[:4000], customer_id=customer_id)
+        except Exception as exc:  # noqa: BLE001  (memory is optional: carry on without it)
+            log_event("recall_failed", ticker=state["ticker"], error=repr(exc))
+            return {"related_reports": None, "log": [f"recall: index unavailable ({type(exc).__name__})"]}
+        if hits:
+            audit.record("related_reports_recalled", ticker=state["ticker"], customer_id=customer_id,
+                         run_ids=[h.run_id for h in hits])
+        return {"related_reports": related_reports_as_prompt(hits) or None,
+                "log": [f"recall: {len(hits)} related report(s)"]}
+
     @traced_node("writer", model_name(writer_llm))
     def writer_node(state: AgentState) -> dict:
         prompt = (
             f"Stock: {state['ticker']}\n\n"
             f"{context_as_prompt(state.get('customer_context'))}"
+            f"{state.get('related_reports') or ''}"
             f"## Research data and news\n{state['research_data']}\n\n"
             f"## Technical analysis\n{state['technical_analysis']}\n"
         )
@@ -274,7 +301,22 @@ def build_graph(
         # Saving must always happen once approved, so it's plain code, not an LLM's choice.
         result = memory.save(state["ticker"], state["final_report"])
         audit.record("report_saved", ticker=state["ticker"])
-        return {"status": "saved", "log": [f"memory: {result}"]}
+        log = [f"memory: {result}"]
+        if report_index is not None:
+            # Only approved reports are remembered: this node runs only after approval.
+            customer_id = state.get("customer_id", "default")
+            run_id = state.get("run_id") or uuid.uuid4().hex[:10]
+            try:
+                chunks = report_index.add_report(run_id, state["ticker"], customer_id, state["final_report"])
+                audit.record("report_indexed", ticker=state["ticker"], customer_id=customer_id, run_id=run_id,
+                             chunks=chunks)
+                log.append(f"memory: indexed {chunks} chunk(s)")
+            except Exception as exc:  # noqa: BLE001  (the report is saved; only the index update failed)
+                log_event("report_index_failed", ticker=state["ticker"], error=repr(exc))
+                audit.record("report_index_failed", ticker=state["ticker"], customer_id=customer_id, run_id=run_id,
+                             error=repr(exc)[:300])
+                log.append(f"memory: not indexed ({type(exc).__name__})")
+        return {"status": "saved", "log": log}
 
     @traced_node("plan_order")
     def plan_order_node(state: AgentState) -> dict:
@@ -407,6 +449,7 @@ def build_graph(
     workflow.add_node("validate", validate_node)
     workflow.add_node("research", research_node)
     workflow.add_node("technical", technical_node)
+    workflow.add_node("recall", recall_node)
     workflow.add_node("writer", writer_node)
     workflow.add_node("critic", critic_node)
     workflow.add_node("approval", approval_node)
@@ -417,7 +460,8 @@ def build_graph(
 
     workflow.add_edge(START, "validate")
     workflow.add_conditional_edges("validate", route_after_validate, ["research", "technical", END])
-    workflow.add_edge(["research", "technical"], "writer")  # writer waits for BOTH branches
+    workflow.add_edge(["research", "technical"], "recall")  # recall waits for BOTH branches
+    workflow.add_edge("recall", "writer")                   # revisions loop back to the writer, not recall
     workflow.add_edge("writer", "critic")
     workflow.add_conditional_edges("critic", route_after_critic, ["writer", "approval"])
     workflow.add_conditional_edges("approval", route_after_approval, ["memory", END])
@@ -454,6 +498,7 @@ def initial_state(ticker: str, customer_id: str = "default", run_id: str | None 
         "error": None,
         "research_data": None,
         "technical_analysis": None,
+        "related_reports": None,
         "draft_report": None,
         "criticism": None,
         "final_report": None,

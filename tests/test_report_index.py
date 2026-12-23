@@ -180,3 +180,13 @@ def test_related_reports_as_prompt():
     assert "- XOM, approved 2026-10-01: Exxon held up well." in prompt
     aapl_line = next(line for line in prompt.splitlines() if line.startswith("- AAPL"))
     assert aapl_line.endswith("...") and len(aapl_line) < 460                       # excerpt, not the whole report
+
+
+def test_from_settings_returns_none_if_the_index_cannot_be_opened(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("a file where Chroma expects a folder")
+    monkeypatch.setattr(report_index, "settings", replace(report_index.settings, rag_enabled=True,
+                                                          vector_dir=str(blocker)))
+    assert ReportIndex.from_settings() is None       # logged; the app starts without memory
