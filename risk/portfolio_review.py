@@ -339,3 +339,122 @@ def _rebalance(weights: dict[str, float], rets: pd.DataFrame, cap: float, limits
     if cash:
         targets["CASH"] = round(cash * 100, 2)
     return suggestions, targets, round(var_t, 2), round(vol_t, 2)
+
+
+# --- Plain-English summary ---------------------------------------------------------------
+
+NOT_ADVICE = ("This summary is for discussion with your advisor and is not investment advice; "
+              "past returns don't guarantee future results.")
+
+
+def _pct(x: float) -> str:
+    """60.0 -> "60%", 21.32 -> "21.32%"."""
+    return f"{x:,.2f}".rstrip("0").rstrip(".") + "%"
+
+
+def _usd(x: float) -> str:
+    return f"${x:,.0f}"
+
+
+def _years(x: float) -> str:
+    return "year" if x == 1 else f"{x:g} years"
+
+
+GOAL_PHRASES = {"retirement": "saving for retirement", "growth": "investing for growth",
+                "income": "investing for income", "preservation": "protecting your savings",
+                "education": "saving for education"}
+
+
+def _article(word: str) -> str:
+    return ("an " if word[:1].lower() in "aeiou" else "a ") + word
+
+
+def _join(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def client_summary(review: PortfolioReview) -> str:
+    """A short, plain-English summary for the client, built only from the review's numbers.
+
+    Deterministic (a template, no LLM), so it's testable and every figure is grounded.
+    """
+    p = review.profile
+    n = len(review.weights_pct)
+    investor = _article(p["risk_tolerance"]) + " investor"
+    sentences = [
+        f"Your {_usd(review.total_value)} portfolio holds {n} investment{'s' if n != 1 else ''}, and you've told "
+        f"us you're {investor} {GOAL_PHRASES[p['goal']]} over the next {_years(p['horizon_years'])}."
+    ]
+
+    # Concentration.
+    if n == 1:
+        sentences.append(f"Everything is in {review.largest_ticker}, so your portfolio rises and falls with that "
+                         f"one investment.")
+    else:
+        limit = _pct(review.concentration_limit_pct)
+        if review.concentrated_positions:
+            flagged = _join(review.concentrated_positions)
+            sentences.append(
+                f"The largest holding, {review.largest_ticker}, is {_pct(review.largest_position_pct)} of the "
+                f"portfolio and the top three make up {_pct(review.top3_pct)}; {flagged} "
+                f"{'is' if len(review.concentrated_positions) == 1 else 'are'} above the {limit} we suggest for any "
+                f"single holding, so your portfolio behaves like about {review.effective_holdings:g} equal-sized "
+                f"holdings rather than {n}.")
+        else:
+            sentences.append(
+                f"No single holding is above the {limit} we suggest (the largest, {review.largest_ticker}, is "
+                f"{_pct(review.largest_position_pct)}), so the money is spread across the equivalent of about "
+                f"{review.effective_holdings:g} equal-sized holdings.")
+
+    # Diversification.
+    vol = (f"over a year your portfolio's value typically moves up or down by about {_pct(review.volatility_pct)} "
+           f"(its volatility)")
+    if review.avg_correlation is None:
+        sentences.append(f"With a single holding there's no diversification, and {vol}.")
+    else:
+        corr = review.avg_correlation
+        together = ("move largely independently of each other" if corr < 0.2 else
+                    "tend to move together to some degree" if corr < 0.5 else "tend to move together closely")
+        sentences.append(f"Your holdings {together} (an average correlation of {corr:g}, where 1 means they always "
+                         f"move in step), and {vol}.")
+
+    # Risk vs. tolerance.
+    sentences.append(
+        f"Your portfolio's Value at Risk, the loss we'd expect to exceed on only 1 day in 20, is {_pct(review.var_pct)} "
+        f"({_usd(review.var_usd)}), and on those bad days the average loss is {_pct(review.es_pct)} "
+        f"({_usd(review.es_usd)}).")
+    limits = review.limits
+    status = review.risk_status
+    sentences.append(
+        f"That puts your portfolio's risk {status} what we'd suggest for {investor}: a daily "
+        f"Value at Risk of up to {_pct(limits['max_var_95_1d_pct'])} and volatility of up to "
+        f"{_pct(limits['max_volatility_pct'])}.")
+
+    # Suggestions.
+    sentences.append(_suggestion_sentence(review))
+    sentences.append(NOT_ADVICE)
+    return " ".join(sentences)
+
+
+def _suggestion_sentence(review: PortfolioReview) -> str:
+    if not review.suggestions:
+        return ("No changes are needed for now; it's worth reviewing again if the holdings or your goals change.")
+    steps = []
+    for s in review.suggestions:
+        if s.action == "reduce" and s.ticker in review.concentrated_positions:
+            steps.append(f"trimming {s.ticker} from {_pct(s.current_weight_pct)} to {_pct(s.target_weight_pct)}")
+    if any(s.action == "increase" for s in review.suggestions):
+        steps.append("spreading that money across the other holdings")
+    if any(s.action == "reduce" and s.ticker not in review.concentrated_positions for s in review.suggestions) \
+            and not review.concentrated_positions:
+        steps.append("reducing each holding a little")
+    cash = next((s for s in review.suggestions if s.action == "add_cash"), None)
+    if cash:
+        steps.append(f"keeping {_pct(cash.target_weight_pct)} in cash or short-term bonds")
+    if any(s.action == "diversify" for s in review.suggestions):
+        steps.append("adding more holdings so no single one has to be so large")
+    effect = ""
+    if review.target_var_pct is not None and review.target_var_pct < review.var_pct:
+        effect = f", which would lower the daily Value at Risk to about {_pct(review.target_var_pct)}"
+    lead = "To bring it in line" if review.risk_status != "within" else "To spread the risk more evenly"
+    return f"{lead}, we'd suggest {_join(steps)}{effect}."

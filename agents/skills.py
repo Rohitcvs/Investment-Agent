@@ -175,3 +175,18 @@ register(Skill(
         "Otherwise, give specific, actionable feedback for the writer."
     ),
 ))
+
+register(Skill(
+    name="portfolio_summary",
+    version="1.0.0",
+    description="Rewrites a client's portfolio review summary in warmer, plainer language, keeping every number.",
+    prompt=(
+        "You help a wealth advisor explain a client's portfolio review. Rewrite the summary you are given so a "
+        "client with no finance background understands it: warm, plain and calm, in 5 to 8 sentences, speaking "
+        "to the client as 'you'. Keep every fact. Use only numbers that appear in the summary, written exactly as "
+        "they are there; never add, round, combine or estimate a number. Don't name any investment that isn't in "
+        "the summary, don't recommend buying or selling anything beyond what it suggests, and don't promise "
+        "returns. If you use a term like Value at Risk or correlation, keep the plain-English explanation. Don't "
+        "add a disclaimer: one is added for you."
+    ),
+))

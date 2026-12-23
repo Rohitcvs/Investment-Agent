@@ -12,6 +12,11 @@ Output guardrail: a report must contain a Buy/Hold/Sell recommendation before
 it can go to a human for approval. This is plain code, so it always runs,
 even when the critic (an LLM) says APPROVED.
 
+Grounding guardrail: text an LLM writes from computed figures (e.g. a client's
+portfolio summary) may only quote numbers that appear in those figures. Like the
+evals' grounding_ratio, but strict: every number counts, including whole numbers
+and dollar amounts, and one made-up number fails the check.
+
 The other guardrails live in the graph:
 - each sub-agent has a step limit, so a tool loop can't run forever
 - the critic reviews every draft, with a revision cap
@@ -91,3 +96,25 @@ def check_report(report: str | None) -> list[str]:
     elif extract_recommendation(report) is None:
         issues.append("The report has no clear Buy, Hold or Sell recommendation.")
     return issues
+
+
+# Any number: 7, 1,234, 2.26, -0.5. Not digits inside words such as tickers (T0) or "S&P500".
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.])-?\d[\d,]*(?:\.\d+)?")
+
+
+def numbers_in(text: str | None) -> set[float]:
+    """Every number in the text, as values (so "60%", "60.0" and "60" are the same number)."""
+    values = set()
+    for match in _NUMBER.findall(text or ""):
+        cleaned = match.replace(",", "").rstrip(".")
+        try:
+            values.add(round(float(cleaned), 4))
+        except ValueError:
+            continue
+    return values
+
+
+def ungrounded_numbers(text: str | None, sources: list[str | None], allowed: set[float] = frozenset()) -> list[float]:
+    """Numbers in `text` that appear in none of the sources (or `allowed`). Empty means grounded."""
+    known = set(allowed).union(*(numbers_in(s) for s in sources))
+    return sorted(n for n in numbers_in(text) if n not in known)
