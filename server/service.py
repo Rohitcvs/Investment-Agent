@@ -13,6 +13,10 @@ Runs can be started two ways:
 
 Every run is also recorded in a RunStore, so its status, trace ID, cost and
 latency survive restarts and feed the /metrics endpoint.
+
+PortfolioReviewService reviews a client's holdings against their risk tolerance
+(risk/portfolio_review.py) and writes a plain-English summary. It is advisory only:
+it never creates, proposes or places orders, and it has no access to the trading code.
 """
 import time
 import uuid
@@ -21,9 +25,12 @@ from concurrent.futures import ThreadPoolExecutor
 from langgraph.types import Command
 
 from agents.graph import initial_state
+from agents.portfolio_summary import summarize_for_client
 from core.observability import estimate_cost, log_event, new_trace_id, trace_id_var
 from core.settings import settings
 from core.store import AWAITING, FINISHED, RunStore
+from risk.portfolio_review import DEFAULT_CONCENTRATION_LIMIT, review_portfolio
+from risk.returns import load_prices, log_returns
 
 
 class AnalysisService:
@@ -155,3 +162,40 @@ class AnalysisService:
 
     def shutdown(self) -> None:
         self._executor.shutdown(wait=True)
+
+
+ADVISORY_NOTE = ("Advisory only: these are suggestions for an advisor to discuss with the client. "
+                 "No orders were created, proposed or placed.")
+
+
+class PortfolioReviewService:
+    """Reviews a client's portfolio. Pure analysis plus an optional, grounded LLM summary; never trades.
+
+    price_loader(ticker, period) -> OHLCV DataFrame; defaults to the cached Yahoo Finance loader.
+    model: a chat model for the optional summary rewrite. None (the default) uses the template,
+    so a review costs no tokens unless a model is passed in explicitly.
+    """
+
+    def __init__(self, price_loader=None, model=None, skill_versions: dict | None = None):
+        self.price_loader = price_loader
+        self.model = model
+        self.skill_versions = skill_versions
+
+    def review(self, holdings: list[dict], profile: dict, concentration_limit: float = DEFAULT_CONCENTRATION_LIMIT,
+               period: str = "1y") -> dict:
+        """The review's metrics, suggestions and client summary. Raises ValueError for unusable input."""
+        from core.market_data import get_price_history
+
+        tickers = list(dict.fromkeys(h["ticker"].strip().upper() for h in holdings))
+        prices = load_prices(tickers, period, loader=self.price_loader or get_price_history)
+        review = review_portfolio(holdings, profile, log_returns(prices), concentration_limit=concentration_limit)
+        summary = summarize_for_client(review, model=self.model, skill_versions=self.skill_versions)
+        log_event("portfolio_reviewed", tickers=tickers, risk_status=review.risk_status,
+                  suggestions=len(review.suggestions), summary_source=summary.source)
+        return {
+            "review": review.to_dict(),
+            "summary": summary.to_dict(),
+            "data": {"period": period, "start": str(prices.index[0].date()), "end": str(prices.index[-1].date())},
+            "advisory_only": True,
+            "note": ADVISORY_NOTE,
+        }
