@@ -14,6 +14,7 @@ Flow:
   GET  /orders/{client_order_id}    one order, refreshed from the broker
   POST /orders/{client_order_id}/cancel   cancel an order that hasn't filled
   GET  /risk/var                    Value at Risk and Expected Shortfall for a portfolio (see risk/)
+  POST /customers/{id}/portfolio-review   review a client's holdings against their risk tolerance (advisory only)
   GET  /audit                       every decision the system made (admin only)
   GET  /skills                      every registered skill and version
   GET  /metrics                     health of recent runs (admin only)
@@ -30,14 +31,16 @@ POST /reports/{run_id}/decision. Paper trading by default (see trading.py).
 from typing import Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agents.context import CustomerContextStore
 from agents.guardrails import validate_ticker
 from agents.skills import list_skills
 from core.audit import AuditLog
 from core.settings import settings
+from risk.portfolio_review import DEFAULT_CONCENTRATION_LIMIT, GOALS, TOLERANCE_LIMITS
 from server.security import ApiKeyAuth, Principal, RateLimiter
+from server.service import PortfolioReviewService
 from trading.orders import BrokerError, CustomerTradingProfile, TradingConfig, TradingStore
 
 
@@ -65,17 +68,59 @@ class CustomerContext(BaseModel):
     notes: str | None = None
 
 
+class HoldingIn(BaseModel):
+    """One position: market_value, or shares and price."""
+    ticker: str
+    market_value: float | None = Field(default=None, gt=0)
+    shares: float | None = Field(default=None, gt=0)
+    price: float | None = Field(default=None, gt=0)
+
+    @field_validator("ticker")
+    @classmethod
+    def _valid_ticker(cls, value: str) -> str:
+        ok, result = validate_ticker(value)
+        if not ok:
+            raise ValueError(result)
+        return result
+
+    @model_validator(mode="after")
+    def _one_way_to_value_it(self):
+        by_value = self.market_value is not None
+        by_shares = self.shares is not None or self.price is not None
+        if by_value == by_shares or (by_shares and (self.shares is None or self.price is None)):
+            raise ValueError("Give market_value, or both shares and price (not both).")
+        return self
+
+
+class ClientProfileIn(BaseModel):
+    risk_tolerance: Literal[tuple(TOLERANCE_LIMITS)]  # conservative, moderate, aggressive
+    goal: Literal[GOALS]
+    horizon_years: float = Field(gt=0, le=100)
+
+
+class PortfolioReviewRequest(BaseModel):
+    holdings: list[HoldingIn] = Field(min_length=1, max_length=50)
+    profile: ClientProfileIn
+    concentration_limit: float = Field(default=DEFAULT_CONCENTRATION_LIMIT, gt=0, le=1)
+    period: Literal["1y", "2y", "5y"] = "1y"
+
+
 def create_app(service, audit: AuditLog, context_store: CustomerContextStore | None = None,
                auth: ApiKeyAuth | None = None, rate_limiter: RateLimiter | None = None,
                trading_store: TradingStore | None = None, trading_config: TradingConfig | None = None,
-               broker_for=None, price_loader=None) -> FastAPI:
-    """price_loader(ticker, period) -> OHLCV DataFrame; defaults to the cached Yahoo Finance loader."""
+               broker_for=None, price_loader=None, review_service: PortfolioReviewService | None = None) -> FastAPI:
+    """price_loader(ticker, period) -> OHLCV DataFrame; defaults to the cached Yahoo Finance loader.
+
+    review_service: defaults to a PortfolioReviewService with no model, so portfolio reviews use
+    the template summary. Pass one with a model to turn on the grounded LLM rewrite.
+    """
     app = FastAPI(title="Investment Agent API")
     trading_store = trading_store or TradingStore()
     trading_config = trading_config or TradingConfig.from_settings()
     context_store = context_store or CustomerContextStore()
     auth = auth or ApiKeyAuth(settings.api_keys, settings.admin_api_keys)
     rate_limiter = rate_limiter or RateLimiter(settings.rate_limit_per_minute)
+    review_service = review_service or PortfolioReviewService(price_loader=price_loader)
 
     def caller(x_api_key: str | None = Header(default=None)) -> Principal:
         principal = auth.authenticate(x_api_key)
@@ -272,6 +317,26 @@ def create_app(service, audit: AuditLog, context_store: CustomerContextStore | N
                             "Monte Carlo draws 10,000 correlated normal paths (seed 42)."),
             "results": [r.to_dict() for r in results],
         }
+
+    @app.post("/customers/{customer_id}/portfolio-review")
+    def portfolio_review(customer_id: str, req: PortfolioReviewRequest, principal: Principal = Depends(caller)):
+        """Review a client's holdings against their risk tolerance. Advisory only: never creates an order."""
+        if not principal.can_access(customer_id):
+            raise HTTPException(status_code=403, detail="You can only review your own portfolio.")
+        # Same per-customer bucket as GET /risk/var: both download price history.
+        enforce_rate_limit(f"risk:{customer_id}", "Too many risk requests. Try again shortly.")
+        holdings = [h.model_dump() for h in req.holdings]
+        try:
+            result = review_service.review(holdings, req.profile.model_dump(), req.concentration_limit, req.period)
+        except ValueError as exc:  # e.g. no price data for a ticker, or too little history
+            raise HTTPException(status_code=422, detail=str(exc))
+        except Exception:
+            raise HTTPException(status_code=502, detail="Could not load price data. Try again shortly.")
+        review = result["review"]
+        audit.record("portfolio_reviewed", customer_id=customer_id, tickers=list(review["weights_pct"]),
+                     risk_status=review["risk_status"], concentrated=review["concentrated_positions"],
+                     suggestions=len(review["suggestions"]), summary_source=result["summary"]["source"])
+        return {"customer_id": customer_id, **result}
 
     @app.get("/audit")
     def audit_log(ticker: str | None = None, limit: int = 100, _: Principal = Depends(admin_only)):
