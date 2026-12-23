@@ -75,8 +75,9 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Deployment gate and hypercare** | A release only ships if eval results meet the thresholds; after release, `/metrics` tracks failure rate, approval rate, latency and cost | `evals/gate.py`, `evals/thresholds.json`, `GET /metrics` |
 | **Order placement** | Off by default. `Broker` interface with a `FakeBroker` (tests) and Alpaca (paper by default, live only with `LIVE_TRADING_CONFIRMED=true` and separate keys); rule-based sizing with limit orders; pre-trade checks (kill switch, market hours, per-order, per-day and per-stock limits, cash, holdings, price sanity), run before approval and again right before placing; customer approval per order; unique `client_order_id` per order; every order stored and audited | `trading/orders.py`, `agents/graph.py`, `/customers/{id}/trading`, `/orders` |
 | **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
-| **MCP server** | Lets Claude Desktop or Claude Code use the system as tools: start analyses, read reports and orders, calculate portfolio risk. A thin client over the REST API, so auth, tenant isolation and rate limits still apply; deliberately no tool can approve or place anything | `mcp_server/server.py`, [docs/MCP.md](docs/MCP.md) |
-| **Delivery** | 144 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Client portfolio review** | Advisory only: concentration (largest position, top 3, HHI, effective holdings), diversification (average correlation, volatility), 1-day 95% VaR/ES against limits for the client's risk tolerance, rebalancing suggestions with reasons, and a plain-English client summary (template by default; an optional LLM rewrite must pass number and ticker grounding checks). Never creates an order | `risk/portfolio_review.py`, `agents/portfolio_summary.py`, `POST /customers/{id}/portfolio-review` |
+| **MCP server** | Lets Claude Desktop or Claude Code use the system as tools: start analyses, read reports and orders, calculate portfolio risk, review a client's portfolio. A thin client over the REST API, so auth, tenant isolation and rate limits still apply; deliberately no tool can approve or place anything | `mcp_server/server.py`, [docs/MCP.md](docs/MCP.md) |
+| **Delivery** | 217 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -87,6 +88,7 @@ agents/               The AI side
   skills.py           Versioned skill registry (every prompt lives here)
   guardrails.py       Input, untrusted-content and output checks
   context.py          Per-customer context store
+  portfolio_summary.py  Client summary of a portfolio review, with an optional grounded LLM rewrite
 trading/
   orders.py           Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
 risk/                 Market-risk analytics (NumPy, pandas, SciPy; no LLM)
@@ -94,10 +96,11 @@ risk/                 Market-risk analytics (NumPy, pandas, SciPy; no LLM)
   var.py              Historical, parametric and Monte Carlo VaR, and Expected Shortfall
   backtest.py         Rolling VaR backtest and Kupiec's proportion-of-failures test
   greeks.py           Black-Scholes price, delta, gamma, vega, theta, rho
+  portfolio_review.py Client portfolio review: concentration, diversification, risk vs. tolerance, rebalancing
 server/               Serving the system
   api.py              FastAPI REST API
   security.py         API-key auth, tenant isolation, rate limiting
-  service.py          Start (sync or async), pause, resume and inspect runs
+  service.py          Start (sync or async), pause, resume and inspect runs; portfolio reviews
 mcp_server/
   server.py           MCP server: the API's features as tools for AI assistants
 core/                 Shared platform pieces
@@ -123,7 +126,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 144 tests, no API key or broker needed
+pytest -v                             # 217 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
@@ -151,6 +154,7 @@ Set `API_KEYS` (and optionally `ADMIN_API_KEYS`) in `.env` to turn on authentica
 | `GET /reports/{run_id}` | Status, report, and metrics (time, tokens, estimated cost) |
 | `GET /audit?ticker=AAPL` | Every decision made for a ticker (admin) |
 | `GET /risk/var?tickers=SPY,AAPL,MSFT&weights=0.4,0.3,0.3` | VaR and Expected Shortfall for a portfolio; optional `confidence` (0.95), `horizon` days (1), `method` (`all`, `historical`, `parametric`, `monte_carlo`), `portfolio_value` (1,000,000), `period` (`1y`, `2y`, `5y`). Needs an API key; rate limited per customer |
+| `POST /customers/{id}/portfolio-review` | Review a client's holdings against their risk tolerance: metrics, rebalancing suggestions and a plain-English summary. Advisory only, never creates an order. A customer key can only review its own portfolio; shares the `/risk/var` rate limit (see [Client portfolio review](#client-portfolio-review)) |
 | `GET /skills` | Every registered skill and version |
 | `GET /metrics?hours=24` | Recent runs: counts by status, failure rate, approval rate, latency, cost (admin) |
 | `PUT /customers/{id}/trading` `{"enabled": true, "max_order_usd": 500}` | Turn order placement on and set the customer's limits, never above the system's (`GET` reads them) |
@@ -204,6 +208,64 @@ Or over the API: `GET /risk/var?tickers=SPY,AAPL,MSFT&confidence=0.99&horizon=10
 The normal-based methods put the 95% VaR a little higher than history does. They understate the tail, though: historical 99% VaR and every historical ES are larger, the signature of fat tails. Backtest over the last 250 days: at 95%, **16 exceptions against 12.5 expected** (6.4%), Kupiec p-value 0.33; at 99%, **3 against 2.5** (1.2%), p-value 0.76. Neither is rejected. Numbers change as new prices arrive.
 
 The technical agent also has a `Risk_Metrics_Calculator` tool (1-day 95% historical VaR and ES on a $10,000 position), and the writer adds a two- or three-sentence "Risk" section when those figures are present (`technical@1.1.0`, `writer@1.2.0`).
+
+## Client portfolio review
+
+A wealth advisor gives the system a client's holdings, goal, time horizon and risk tolerance (`conservative`, `moderate` or `aggressive`). It explains how risky the portfolio is in plain English and suggests how to rebalance. **It is advisory only:** it returns numbers and suggestions, never creates, proposes or places an order, and `risk/portfolio_review.py` imports nothing from `trading/`.
+
+What it measures:
+
+- **Concentration:** the largest position, the top 3, and the Herfindahl-Hirschman Index (HHI, the sum of squared weights: 1.0 for one stock, 0.2 for five equal ones). Its inverse is the *effective number of holdings*: 60% in one stock out of five behaves like 2.5 equal holdings. Any position above 20% is flagged.
+- **Diversification:** the average correlation between holdings (near 1 means they move together, so owning several helps little) and annual volatility.
+- **Risk vs. tolerance:** the 1-day 95% Value at Risk and Expected Shortfall (from `risk/var.py`) and volatility, compared with the limits for the client's tolerance: `within`, `above`, or `well above` (more than 1.5×).
+
+| Tolerance | Max 1-day 95% VaR | Max annual volatility |
+|---|---|---|
+| Conservative | 1.0% | 10% |
+| Moderate | 1.75% | 16% |
+| Aggressive | 3.0% | 28% |
+
+The limits live in one constant, `TOLERANCE_LIMITS`. They're consistent with each other: for normal returns, 1-day 95% VaR is about 0.104 × annual volatility.
+
+- **Rebalancing suggestions:** trim any position above 20% and spread the excess over the other holdings. If the portfolio is still too risky, hold part of it in cash, assumed to earn 0% over a day, so risk scales down in proportion. Each suggestion has a target weight and a reason, and the response shows the VaR and volatility the targets would have.
+- **Client summary:** 5 to 8 sentences built from the numbers by a template, with Value at Risk and correlation each explained once and a "not investment advice" line at the end. A chat model can optionally rewrite it in warmer language (the `portfolio_summary` skill). The rewrite is used only if every number it quotes appears in the computed review and every ticker it names is one the client holds; otherwise the template is returned with the reason. The API and MCP tool use the template unless a model is passed in.
+
+Example: a moderate investor saving for retirement over 20 years, $100,000 with 60% in AAPL and 10% each in MSFT, JNJ, KO and XOM. Daily prices from 2025-12-23 to 2026-12-22, run on 2026-12-22.
+
+```bash
+curl -X POST http://127.0.0.1:8000/customers/acme/portfolio-review \
+  -H "X-API-Key: key-abc" -H "Content-Type: application/json" -d '{
+    "holdings": [{"ticker": "AAPL", "market_value": 60000}, {"ticker": "MSFT", "market_value": 10000},
+                 {"ticker": "JNJ", "shares": 50, "price": 200}, {"ticker": "KO", "market_value": 10000},
+                 {"ticker": "XOM", "market_value": 10000}],
+    "profile": {"risk_tolerance": "moderate", "goal": "retirement", "horizon_years": 20}}'
+```
+
+```json
+{
+  "customer_id": "acme",
+  "review": {
+    "largest_ticker": "AAPL", "largest_position_pct": 60.0, "top3_pct": 80.0,
+    "hhi": 0.4, "effective_holdings": 2.5, "concentrated_positions": ["AAPL"],
+    "avg_correlation": 0.09, "volatility_pct": 17.37,
+    "var_pct": 1.54, "var_usd": 1537.26, "es_pct": 2.32, "es_usd": 2324.9,
+    "limits": {"max_var_95_1d_pct": 1.75, "max_volatility_pct": 16.0},
+    "var_status": "within", "volatility_status": "above", "risk_status": "above",
+    "suggestions": [
+      {"action": "reduce", "ticker": "AAPL", "current_weight_pct": 60.0, "target_weight_pct": 20.0,
+       "reason": "AAPL is 60.0% of the portfolio, above the 20.0% limit for one position. ..."},
+      {"action": "increase", "ticker": "MSFT", "current_weight_pct": 10.0, "target_weight_pct": 20.0, "reason": "..."}
+    ],
+    "target_weights_pct": {"AAPL": 20.0, "MSFT": 20.0, "JNJ": 20.0, "KO": 20.0, "XOM": 20.0},
+    "target_var_pct": 1.28, "target_volatility_pct": 13.12
+  },
+  "summary": {"source": "template", "text": "Your $100,000 portfolio holds 5 investments, ... To bring it in line, we'd suggest trimming AAPL from 60% to 20% and spreading that money across the other holdings, which would lower its volatility to about 13.12% and the daily Value at Risk to about 1.28%. This summary is for discussion with your advisor and is not investment advice; ..."},
+  "advisory_only": true,
+  "note": "Advisory only: these are suggestions for an advisor to discuss with the client. No orders were created, proposed or placed."
+}
+```
+
+The same five stocks held equally (20% each) give HHI 0.2, 5 effective holdings, 13.12% volatility and a 1.28% VaR: `within` the moderate limits, with no suggestions. Numbers change as new prices arrive.
 
 ## Evaluation
 

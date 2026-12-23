@@ -10,12 +10,13 @@ How the investment agent is built as a system: requirements, architecture, data,
 - Reports are tailored to the customer's context (risk tolerance, time horizon).
 - A person approves every report before it is saved or relied on.
 - Every decision the system makes can be looked up afterwards.
+- An advisor can review a client's portfolio (concentration, diversification, risk against the client's tolerance) and get rebalancing suggestions and a plain-English summary. This is advisory only: it never creates an order.
 
 **Non-functional**
 
 | Requirement | Target | How it's met |
 |---|---|---|
-| Trustworthy output | No made-up numbers; a clear recommendation every time | Grounded prompts, critic loop, code-based output check, grounding evals |
+| Trustworthy output | No made-up numbers; a clear recommendation every time | Grounded prompts, critic loop, code-based output check, grounding evals; client summaries are a template by default, and an LLM rewrite is used only if every number and ticker in it is grounded |
 | Safety | No action without a person's approval; customers can't see each other's data | Human-in-the-loop interrupt, API keys mapped to customers |
 | Latency | API answers in milliseconds even though a run takes up to 2 minutes | Async mode: `202 Accepted`, then poll |
 | Cost | ≤ $0.05 per run on average | Shared data fetch, caching, cheaper critic model; enforced by the deployment gate |
@@ -64,6 +65,7 @@ flowchart LR
 | Observability | JSON logs with a trace ID, per-step timing, tokens and cost, optional LangSmith traces | `core/observability.py` |
 | Audit | Append-only record of every decision | `core/audit.py` |
 | Quality | Eval dataset, scorers, LLM judge, deployment gate | `evals/` |
+| Risk analytics | VaR/ES, backtest, greeks; client portfolio review (plain functions, no LLM, no trading imports) | `risk/`, `agents/portfolio_summary.py` |
 
 ## 4. Request lifecycle
 
@@ -117,11 +119,14 @@ Run status moves through: `queued` → `running` → `awaiting_approval` → `sa
 | One customer floods the API | Token-bucket rate limit returns `429` with `Retry-After` |
 | A new prompt makes reports worse | Deployment gate blocks the release; after release, pin the old skill version to roll back |
 | Two saves to memory at the same time | Per-file lock plus atomic write-and-rename |
+| An LLM rewrite of a client summary invents a number or names a stock the client doesn't hold | Grounding check rejects it; the deterministic template is returned with the reason, and the fallback is logged |
+| A portfolio review is asked for another customer | `403`; nothing is downloaded or audited |
 
 ## 7. Security
 
 - **Authentication:** API key in `X-API-Key`, compared in constant time. Keys map to one customer each; admin keys can see everything.
 - **Tenant isolation:** the customer comes from the key, never the request body. Another customer's run returns `404`, so run IDs can't be probed; another customer's context returns `403`. Audit log and metrics are admin only.
+- **Advisory analytics can't trade:** the portfolio review returns suggestions and target weights only. Its module imports nothing from `trading/` (a test checks this), its response is marked `advisory_only`, and the MCP tool for it is annotated read-only.
 - **Least privilege for agents:** agents only get read-only tools. The research agent's memory tool refuses `save`; reports are saved by plain code, and only after a person approves.
 - **Untrusted input:** tickers are validated by pattern before any tokens are spent; web results are wrapped and scrubbed before they reach a prompt.
 - **Secrets:** read from the environment, never committed (`.env` is git-ignored).
