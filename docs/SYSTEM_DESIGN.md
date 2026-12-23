@@ -7,7 +7,7 @@ How the investment agent is built as a system: requirements, architecture, data,
 **Functional**
 
 - A customer submits a ticker and gets a Buy/Hold/Sell report grounded in real price data and recent news.
-- Reports are tailored to the customer's context (risk tolerance, time horizon).
+- Reports are tailored to the customer's context (risk tolerance, time horizon) and can draw on that customer's past approved reports (RAG).
 - A person approves every report before it is saved or relied on.
 - Every decision the system makes can be looked up afterwards.
 - An advisor can review a client's portfolio (concentration, diversification, risk against the client's tolerance) and get rebalancing suggestions and a plain-English summary. This is advisory only: it never creates an order.
@@ -28,7 +28,7 @@ How the investment agent is built as a system: requirements, architecture, data,
 These are planning assumptions, not measurements.
 
 - 500 customers × 20 reports a day = **10,000 runs a day**, about 0.12 runs a second on average, maybe 1–2 a second at peak.
-- Each run makes roughly 8–12 LLM calls (two ReAct sub-agents, the writer, the critic, up to 3 revisions).
+- Each run makes roughly 8–12 LLM calls (two ReAct sub-agents, the writer, the critic, up to 3 revisions), plus one embedding call for recall and one per approved report for indexing (a tiny share of the cost).
 - At up to 2 minutes a run and 2 runs a second at peak, about **240 runs are in flight at once**. That's why runs go on a queue with a worker pool, instead of holding an HTTP request open.
 - The bottleneck is the LLM provider's rate limit and cost, not CPU or the database. Data volume is small: about 10,000 rows a day in `runs`, plus checkpoints.
 
@@ -49,6 +49,8 @@ flowchart LR
     graph --> ckpt[(Checkpoints<br/>SQLite)]
     svc --> runs[(Run store<br/>SQLite)]
     graph --> ctx[(Customer context<br/>SQLite)]
+    graph --> vec[(Report index<br/>Chroma)]
+    vec --> emb[(Embeddings<br/>OpenAI)]
     graph --> audit[(Audit log<br/>JSONL)]
     graph -. logs, traces .-> obs[Structured logs<br/>+ LangSmith]
 ```
@@ -57,7 +59,8 @@ flowchart LR
 |---|---|---|
 | API | Validation, authentication, tenant isolation, rate limiting, idempotency | `server/api.py`, `server/security.py` |
 | Service | One entry point for API, UI and evals; sync or async runs; pause and resume | `server/service.py` |
-| Orchestration | Agent graph: parallel fan-out, critic loop, approval interrupt | `agents/graph.py` |
+| Orchestration | Agent graph: parallel fan-out, recall, critic loop, approval interrupt | `agents/graph.py` |
+| Retrieval (RAG) | Index approved reports; recall a customer's related reports for the writer | `agents/report_index.py` |
 | Skills | Every prompt is a versioned, reusable skill | `agents/skills.py` |
 | Tools | Data fetching with retries and caching; untrusted content wrapped | `agents/tools.py`, `core/resilience.py` |
 | Guardrails | Input validation, step limits, revision cap, output check, prompt-injection defense, human approval | `agents/guardrails.py`, `agents/graph.py` |
@@ -81,14 +84,16 @@ sequenceDiagram
     A->>S: submit(ticker, customer)
     S-->>C: 202 {run_id, status: queued}
     S->>G: run on worker thread
-    G->>G: research + technical in parallel, writer, critic (up to 3 revisions)
+    G->>G: research + technical in parallel
+    G->>G: recall: search this customer's approved reports (Chroma)
+    G->>G: writer (with related past reports), critic (up to 3 revisions)
     G->>G: output check, then pause at approval (checkpoint saved)
     C->>A: GET /reports/{run_id}
     A-->>C: awaiting_approval + draft + warnings
     R->>A: POST /reports/{run_id}/decision {approved: true}
     A->>S: decide()
     S->>G: resume from checkpoint
-    G->>G: save report, audit "report_saved"
+    G->>G: save report, index it for recall, audit "report_saved" + "report_indexed"
     A-->>R: status: saved
 ```
 
@@ -101,6 +106,7 @@ sequenceDiagram
 | `customer_context` (SQLite) | `customer_id` PK, validated JSON | Structured facts every agent reads before acting |
 | Audit log (JSONL) | `ts`, `trace_id`, `ticker`, `event`, `details` | Append-only answer to "what did it decide, and why?" |
 | Report memory (JSON) | ticker → list of approved reports | Historical context for the next run; written atomically under a lock |
+| Report index (Chroma, `VECTOR_DIR`) | chunk id `<run_id>-<i>`, embedding, text; metadata `ticker`, `customer_id`, `run_id`, `saved_at` | Similarity search over approved reports, always filtered by `customer_id`; re-indexing a run replaces its chunks |
 
 Run status moves through: `queued` → `running` → `awaiting_approval` → `saved` or `rejected`, with `rejected_input` and `failed` as other final states.
 
@@ -119,6 +125,8 @@ Run status moves through: `queued` → `running` → `awaiting_approval` → `sa
 | One customer floods the API | Token-bucket rate limit returns `429` with `Retry-After` |
 | A new prompt makes reports worse | Deployment gate blocks the release; after release, pin the old skill version to roll back |
 | Two saves to memory at the same time | Per-file lock plus atomic write-and-rename |
+| The report index (Chroma) or the embedding API is unavailable | Recall logs the error and the writer works without past reports; indexing failures are logged and audited, and the report stays saved. If the index can't be opened at startup, the app starts with memory off |
+| An unrelated past report is the closest match | Hits beyond the relevance threshold (cosine distance 0.75) are dropped, so nothing is passed to the writer |
 | An LLM rewrite of a client summary invents a number or names a stock the client doesn't hold | Grounding check rejects it; the deterministic template is returned with the reason, and the fallback is logged |
 | A portfolio review is asked for another customer | `403`; nothing is downloaded or audited |
 
@@ -127,6 +135,8 @@ Run status moves through: `queued` → `running` → `awaiting_approval` → `sa
 - **Authentication:** API key in `X-API-Key`, compared in constant time. Keys map to one customer each; admin keys can see everything.
 - **Tenant isolation:** the customer comes from the key, never the request body. Another customer's run returns `404`, so run IDs can't be probed; another customer's context returns `403`. Audit log and metrics are admin only.
 - **Advisory analytics can't trade:** the portfolio review returns suggestions and target weights only. Its module imports nothing from `trading/` (a test checks this), its response is marked `advisory_only`, and the MCP tool for it is annotated read-only.
+- **Customer isolation in retrieval:** every search of the report index is filtered by `customer_id`, so one customer's reports never reach another customer's prompt (tested).
+- **Only approved content is remembered:** reports are indexed in the memory step, which runs only after a person approves, so a draft or rejected report can never be recalled.
 - **Least privilege for agents:** agents only get read-only tools. The research agent's memory tool refuses `save`; reports are saved by plain code, and only after a person approves.
 - **Untrusted input:** tickers are validated by pattern before any tokens are spent; web results are wrapped and scrubbed before they reach a prompt.
 - **Secrets:** read from the environment, never committed (`.env` is git-ignored).
@@ -140,7 +150,7 @@ The current build runs on one machine. The interfaces were chosen so each piece 
 | Thread pool in the API process | Queue (SQS or Celery + Redis) feeding a separate, autoscaled worker fleet | API servers stay stateless; workers scale with queue depth |
 | SQLite | Postgres (runs, checkpoints, context) | Many servers sharing one database; LangGraph has a Postgres checkpointer |
 | In-process TTL cache and rate-limit buckets | Redis | Shared across every server |
-| JSON file memory | Postgres table, plus a vector index when history grows | Concurrent writers; semantic retrieval of past reports |
+| JSON file memory, local Chroma index | Postgres table; Chroma server or pgvector for the index | Concurrent writers and many servers sharing one index |
 | JSONL audit log | Append-only table or log pipeline, with retention rules | Queryable and tamper-evident |
 | Env-variable API keys | Hashed keys in the database, or OAuth/SSO | Rotation and revocation |
 | Direct LLM calls | An LLM gateway with provider fallback, per-customer token budgets and request queuing | The provider's rate limit is the real bottleneck |
