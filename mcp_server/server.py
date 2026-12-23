@@ -8,7 +8,8 @@ customer's API key, so the API's authentication, ownership checks, rate
 limits and audit trail all still apply. The server adds no new permissions.
 
 What the tools can and can't do:
-- Read: health, skills, reports, orders, portfolio risk.
+- Read: health, skills, reports, orders, portfolio risk, and a client portfolio review
+  (metrics, rebalancing suggestions and a plain-English summary; advisory only).
 - Start an analysis: the same as POST /reports, including its rate limit.
 - Never: approve a report, approve or place an order, or change trading settings.
   Those decisions stay with a person in the app, so an assistant can't approve
@@ -16,6 +17,9 @@ What the tools can and can't do:
 
 Run it (Claude Desktop starts it for you once configured):
     INVESTMENT_AGENT_URL=http://localhost:8000 INVESTMENT_AGENT_API_KEY=... python -m mcp_server.server
+
+Set INVESTMENT_AGENT_CUSTOMER_ID to the customer the key belongs to, so portfolio_review
+knows whose portfolio it is reviewing. The API still checks that the key matches.
 """
 from __future__ import annotations
 
@@ -25,6 +29,8 @@ import time
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel, Field
 
 INSTRUCTIONS = (
     "Tools for the Investment Agent, a multi-agent stock analysis system. Reports are research, "
@@ -67,6 +73,17 @@ class ApiClient:
         return response.json()
 
 
+class HoldingArg(BaseModel):
+    """One position in the client's portfolio: market_value, or shares and price."""
+    ticker: str = Field(description="Stock ticker, e.g. AAPL")
+    market_value: float | None = Field(default=None, description="Current value of the position in dollars")
+    shares: float | None = Field(default=None, description="Number of shares (use with price)")
+    price: float | None = Field(default=None, description="Price per share in dollars (use with shares)")
+
+
+REVIEW_NEXT_STEP = ("These are suggestions for an advisor to discuss with the client, not orders. This tool can't "
+                    "create, propose or place orders; any change is made by a person.")
+
 IN_PROGRESS = {"queued", "running"}
 NEXT_STEPS = {
     "awaiting_approval": "The report is waiting for a person to approve it in the app. This tool can't approve it.",
@@ -87,8 +104,10 @@ def _report_summary(run: dict) -> dict:
     return summary
 
 
-def build_server(client: ApiClient | None = None, poll_interval: float = 2.0) -> MCPServer:
+def build_server(client: ApiClient | None = None, poll_interval: float = 2.0,
+                 customer_id: str | None = None) -> MCPServer:
     client = client or ApiClient()
+    default_customer = customer_id if customer_id is not None else os.getenv("INVESTMENT_AGENT_CUSTOMER_ID", "")
     server = MCPServer("investment-agent", instructions=INSTRUCTIONS)
 
     @server.tool()
@@ -119,6 +138,33 @@ def build_server(client: ApiClient | None = None, poll_interval: float = 2.0) ->
         if weights:
             params["weights"] = weights
         return client.request("GET", "/risk/var", params=params)
+
+    @server.tool(annotations=ToolAnnotations(title="Client portfolio review", read_only_hint=True,
+                                             destructive_hint=False, idempotent_hint=True))
+    def portfolio_review(holdings: list[HoldingArg], risk_tolerance: str, goal: str, horizon_years: float,
+                         concentration_limit: float = 0.20, customer_id: str | None = None) -> dict:
+        """Review a client's portfolio against their risk tolerance. Advisory only: never creates orders.
+
+        Returns concentration (largest position, top 3, HHI, effective number of holdings),
+        diversification (average correlation, annual volatility), 1-day 95% Value at Risk and
+        Expected Shortfall compared with the client's limits, rebalancing suggestions with reasons,
+        and a plain-English summary for the client.
+
+        holdings: each with a ticker and market_value, or shares and price.
+        risk_tolerance: conservative, moderate or aggressive.
+        goal: retirement, growth, income, preservation or education.
+        horizon_years: how long the client plans to invest.
+        concentration_limit: the most any one position should be (0.20 = 20%).
+        customer_id: whose portfolio; defaults to the customer this server is set up for.
+        """
+        customer = customer_id or default_customer
+        if not customer:
+            raise ApiError("No customer ID: pass customer_id, or set INVESTMENT_AGENT_CUSTOMER_ID for this server.")
+        body = {"holdings": [h.model_dump(exclude_none=True) for h in holdings],
+                "profile": {"risk_tolerance": risk_tolerance, "goal": goal, "horizon_years": horizon_years},
+                "concentration_limit": concentration_limit}
+        result = client.request("POST", f"/customers/{customer}/portfolio-review", json=body)
+        return {**result, "next_step": REVIEW_NEXT_STEP}
 
     @server.tool()
     def start_analysis(ticker: str, wait_seconds: int = 120, request_id: str | None = None) -> dict:

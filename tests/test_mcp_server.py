@@ -13,14 +13,14 @@ from server.service import AnalysisService
 from tests.test_api import _fake_price_loader
 
 
-def make_mcp(make_graph, api_key="key-acme", graph_options=None, **app_options):
+def make_mcp(make_graph, api_key="key-acme", graph_options=None, customer_id="acme", **app_options):
     graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy."] * 3, require_approval=True,
                                     **(graph_options or {}))
     auth = ApiKeyAuth({"key-acme": "acme", "key-globex": "globex"}, {"key-admin"})
     app_options.setdefault("rate_limiter", RateLimiter(0))  # 0 = no limit
     app = create_app(AnalysisService(graph), audit, auth=auth, price_loader=_fake_price_loader([]), **app_options)
     http = TestClient(app)
-    return build_server(ApiClient(api_key=api_key, http=http), poll_interval=0.05), http
+    return build_server(ApiClient(api_key=api_key, http=http), poll_interval=0.05, customer_id=customer_id), http
 
 
 def call(server, name, **args):
@@ -39,9 +39,9 @@ def call(server, name, **args):
 def test_server_offers_no_tool_that_approves_or_places_anything(make_graph):
     server, _ = make_mcp(make_graph)
     names = {tool.name for tool in asyncio.run(server.list_tools())}
-    assert names == {"health", "list_skills", "get_report", "portfolio_risk",
+    assert names == {"health", "list_skills", "get_report", "portfolio_risk", "portfolio_review",
                      "start_analysis", "list_orders", "get_order"}
-    assert not any(word in name for name in names for word in ("approve", "decide", "place", "cancel"))
+    assert not any(word in name for name in names for word in ("approve", "decide", "place", "cancel", "order_"))
 
 
 def test_health_and_skills(make_graph):
@@ -159,3 +159,62 @@ def test_customers_cannot_read_each_others_orders_through_mcp(make_graph):
     assert call(server, "list_orders")["orders"] == []
     with pytest.raises(ApiError, match="404"):
         call(server, "get_order", client_order_id=acme_order["client_order_id"])
+
+
+# --- Step 4: client portfolio review (advisory only) --------------------------------
+
+REVIEW_ARGS = {
+    "holdings": [{"ticker": "AAPL", "market_value": 60_000}, {"ticker": "MSFT", "market_value": 10_000},
+                 {"ticker": "JNJ", "shares": 50, "price": 200.0}, {"ticker": "KO", "market_value": 10_000},
+                 {"ticker": "XOM", "market_value": 10_000}],
+    "risk_tolerance": "moderate", "goal": "retirement", "horizon_years": 20,
+}
+
+
+def test_portfolio_review_is_marked_read_only():
+    server = build_server(ApiClient(api_key="k", http=TestClient(create_app(None, None))), customer_id="acme")
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    review = tools["portfolio_review"]
+    assert review.annotations.read_only_hint is True and review.annotations.destructive_hint is False
+    assert "Advisory only" in review.description
+    assert set(review.input_schema["properties"]) >= {"holdings", "risk_tolerance", "goal", "horizon_years"}
+
+
+def test_portfolio_review_returns_metrics_suggestions_and_summary_without_orders(make_graph):
+    from trading.orders import TradingStore
+
+    store = TradingStore()
+    server, _ = make_mcp(make_graph, trading_store=store)
+    result = call(server, "portfolio_review", **REVIEW_ARGS)
+
+    assert result["customer_id"] == "acme" and result["advisory_only"] is True
+    assert result["review"]["largest_ticker"] == "AAPL" and result["review"]["concentrated_positions"] == ["AAPL"]
+    assert result["review"]["suggestions"] and result["summary"]["source"] == "template"
+    assert "can't create, propose or place orders" in result["next_step"]
+    assert store.orders_for("acme") == []                     # nothing was ordered
+
+
+def test_portfolio_review_cannot_review_another_customer(make_graph):
+    server, _ = make_mcp(make_graph, api_key="key-globex", customer_id="globex")
+    with pytest.raises(ApiError, match="403"):
+        call(server, "portfolio_review", **REVIEW_ARGS, customer_id="acme")
+    assert call(server, "portfolio_review", **REVIEW_ARGS)["customer_id"] == "globex"   # its own is fine
+
+
+def test_portfolio_review_bad_input_is_a_clear_tool_error(make_graph):
+    server, _ = make_mcp(make_graph)
+    with pytest.raises(ApiError, match="422"):
+        call(server, "portfolio_review", **{**REVIEW_ARGS, "risk_tolerance": "yolo"})
+    with pytest.raises(ApiError, match="422"):
+        call(server, "portfolio_review", **{**REVIEW_ARGS, "holdings": [{"ticker": "AAPL", "market_value": -1}]})
+
+
+def test_portfolio_review_needs_a_customer_id(make_graph, monkeypatch):
+    monkeypatch.delenv("INVESTMENT_AGENT_CUSTOMER_ID", raising=False)
+    server, _ = make_mcp(make_graph, customer_id=None)
+    with pytest.raises(ApiError, match="INVESTMENT_AGENT_CUSTOMER_ID"):
+        call(server, "portfolio_review", **REVIEW_ARGS)
+    monkeypatch.setenv("INVESTMENT_AGENT_CUSTOMER_ID", "acme")
+    server, _ = make_mcp(make_graph, customer_id=None)
+    assert call(server, "portfolio_review", **REVIEW_ARGS)["customer_id"] == "acme"
+
