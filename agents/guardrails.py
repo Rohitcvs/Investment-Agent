@@ -15,7 +15,8 @@ even when the critic (an LLM) says APPROVED.
 Grounding guardrail: text an LLM writes from computed figures (e.g. a client's
 portfolio summary) may only quote numbers that appear in those figures. Like the
 evals' grounding_ratio, but strict: every number counts, including whole numbers
-and dollar amounts, and one made-up number fails the check.
+and dollar amounts, and one made-up number fails the check. It may also only name
+tickers it was given (see unknown_tickers).
 
 The other guardrails live in the graph:
 - each sub-agent has a step limit, so a tool loop can't run forever
@@ -118,3 +119,24 @@ def ungrounded_numbers(text: str | None, sources: list[str | None], allowed: set
     """Numbers in `text` that appear in none of the sources (or `allowed`). Empty means grounded."""
     known = set(allowed).union(*(numbers_in(s) for s in sources))
     return sorted(n for n in numbers_in(text) if n not in known)
+
+
+# Anything that looks like a ticker: an all-caps word of 1-5 characters, optionally with a
+# class or exchange suffix (AAPL, BRK.B, SHOP.TO, T0). Ordinary capitalized words ("Right")
+# have lowercase letters, so they never match.
+_TICKER_LIKE = re.compile(r"(?<![\w.$&\-])[A-Z][A-Z0-9]{0,4}(?:[.\-][A-Z]{1,2})?(?![\w&]|[.\-][A-Z])")
+
+# All-caps words that are not tickers in plain-English text. Extend it if a common word is
+# wrongly flagged; anything else that looks like a ticker must be one the text was given.
+COMMON_UPPERCASE_WORDS = frozenset({
+    "A", "I", "OK", "US", "USA", "UK", "EU", "AI", "CEO", "CFO", "IPO", "GDP", "CPI", "FED", "ETF", "ETFS",
+    "ESG", "IRA", "VAR", "ES", "HHI", "FAQ", "NOTE", "CASH",
+})
+
+
+def unknown_tickers(text: str | None, allowed: set[str], sources: list[str | None] = ()) -> list[str]:
+    """Ticker-like words in `text` that are neither `allowed` nor in any of the sources. Empty means grounded."""
+    known = {t.upper() for t in allowed} | COMMON_UPPERCASE_WORDS
+    for source in sources:
+        known.update(_TICKER_LIKE.findall(source or ""))
+    return sorted({t for t in _TICKER_LIKE.findall(text or "") if t not in known})

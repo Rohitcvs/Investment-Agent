@@ -4,7 +4,7 @@ import re
 import pytest
 from langchain_core.messages import AIMessage
 
-from agents.guardrails import numbers_in, ungrounded_numbers
+from agents.guardrails import numbers_in, ungrounded_numbers, unknown_tickers
 from agents.portfolio_summary import review_numbers, summarize_for_client
 from agents.skills import get_skill
 from risk.portfolio_review import NOT_ADVICE, client_summary, review_portfolio
@@ -156,3 +156,29 @@ def test_a_pinned_skill_version_is_recorded():
     summary = summarize_for_client(review, model=FakeModel([AIMessage(content=grounded_rewrite(review))]),
                                    skill_versions={"portfolio_summary": "1.0.0"})
     assert summary.to_dict()["skill"] == "portfolio_summary@1.0.0"
+
+
+# --- Ticker check ------------------------------------------------------------------------
+
+def test_unknown_tickers_ignores_common_words_and_the_clients_own_tickers():
+    text = "T0, BRK.B and BRK-B are yours. A US ETF tracking the S&P 500 is different, I think. Done. OK?"
+    assert unknown_tickers(text, {"T0", "BRK.B", "BRK-B"}) == []
+    assert unknown_tickers("Unlike TSLA, TSLA's rivals or NVDA-like names.", {"T0"}) == ["NVDA", "TSLA"]
+    assert unknown_tickers("Moving 15% to CASH.", set()) == []
+    assert unknown_tickers("Like the template's ZZZ.", set(), sources=["about ZZZ"]) == []
+
+
+def test_a_rewrite_naming_a_ticker_the_client_doesnt_hold_falls_back():
+    review = concentrated_review()
+    reply = grounded_rewrite(review) + " You could also look at NVDA."
+    summary = summarize_for_client(review, model=FakeModel([AIMessage(content=reply)]))
+    assert summary.source == "template" and summary.text == client_summary(review)
+    assert summary.fallback_reason == "tickers not in the client's holdings"
+    assert summary.unknown_tickers == ["NVDA"] and summary.ungrounded_numbers == []
+
+
+def test_a_rewrite_naming_only_the_clients_tickers_is_used():
+    review = concentrated_review()
+    reply = grounded_rewrite(review) + " T1, T2, T3 and T4 would each take a share of what's trimmed from T0."
+    summary = summarize_for_client(review, model=FakeModel([AIMessage(content=reply)]))
+    assert summary.source == "llm" and summary.unknown_tickers == []

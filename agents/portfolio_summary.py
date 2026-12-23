@@ -6,9 +6,10 @@ By default the summary is the deterministic template from risk.portfolio_review
 
 If a chat model is passed, it may rewrite the template in warmer language, using the
 versioned `portfolio_summary` skill. The rewrite is only used if it passes the grounding
-guardrail: every number in it must appear in the template or the computed review. One
-made-up number, an empty answer, an error or an over-long answer falls back to the
-template. The "not investment advice" line is always added by code, never left to the model.
+guardrails: every number in it must appear in the template or the computed review, and
+every ticker it names must be one of the client's holdings. One made-up number, an
+unknown ticker, an empty answer, an error or an over-long answer falls back to the
+template, with the reason recorded. The "not investment advice" line is always added by code, never left to the model.
 """
 import re
 from dataclasses import asdict, dataclass, field
@@ -16,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from agents.guardrails import numbers_in, ungrounded_numbers
+from agents.guardrails import numbers_in, ungrounded_numbers, unknown_tickers
 from agents.skills import get_skill
 from core.observability import log_event
 from risk.portfolio_review import NOT_ADVICE, PortfolioReview, client_summary
@@ -33,6 +34,7 @@ class ClientSummary:
     skill: str | None = None                     # e.g. "portfolio_summary@1.0.0" when a model was asked
     fallback_reason: str | None = None           # why an LLM rewrite wasn't used
     ungrounded_numbers: list[float] = field(default_factory=list)
+    unknown_tickers: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -74,10 +76,11 @@ def summarize_for_client(review: PortfolioReview, model: BaseChatModel | None = 
 
     skill = get_skill("portfolio_summary", pins=skill_versions)
 
-    def fallback(reason: str, numbers: list[float] | None = None) -> ClientSummary:
-        log_event("portfolio_summary_fallback", reason=reason, skill=skill.key, ungrounded=numbers or [])
+    def fallback(reason: str, numbers: list[float] | None = None, tickers: list[str] | None = None) -> ClientSummary:
+        log_event("portfolio_summary_fallback", reason=reason, skill=skill.key, ungrounded=numbers or [],
+                  unknown_tickers=tickers or [])
         return ClientSummary(text=template, source="template", skill=skill.key, fallback_reason=reason,
-                             ungrounded_numbers=numbers or [])
+                             ungrounded_numbers=numbers or [], unknown_tickers=tickers or [])
 
     draft = template.replace(NOT_ADVICE, "").strip()
     try:
@@ -93,4 +96,7 @@ def summarize_for_client(review: PortfolioReview, model: BaseChatModel | None = 
     made_up = ungrounded_numbers(body, [template], allowed=review_numbers(review))
     if made_up:
         return fallback("numbers not in the review", made_up)
+    strangers = unknown_tickers(body, set(review.weights_pct), sources=[template])
+    if strangers:
+        return fallback("tickers not in the client's holdings", tickers=strangers)
     return ClientSummary(text=f"{body} {NOT_ADVICE}", source="llm", skill=skill.key)
