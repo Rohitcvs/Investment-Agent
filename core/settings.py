@@ -45,6 +45,13 @@ class Settings:
     # Persistence: checkpoints, run records and customer context survive restarts
     database_file: str = os.getenv("DATABASE_FILE", "agent.db")
 
+    # Memory of past reports (RAG): approved reports are indexed in a Chroma vector
+    # database, and the writer is shown related past reports for the same customer.
+    rag_enabled: bool = _bool("RAG_ENABLED", True)
+    vector_dir: str = os.getenv("VECTOR_DIR", "report_index")              # Chroma's folder on disk
+    embedding_model: str = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    rag_top_k: int = int(os.getenv("RAG_TOP_K", "3"))                       # related reports per run
+
     # Async processing: how many analyses can run in the background at once
     worker_threads: int = int(os.getenv("WORKER_THREADS", "2"))
 

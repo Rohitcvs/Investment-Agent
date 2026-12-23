@@ -52,6 +52,7 @@ def main():
         memory=MemoryTool(file_path=os.path.join(HERE, "eval_memory.json")),
         audit=AuditLog(os.path.join(HERE, "eval_audit.jsonl")),
         require_approval=False,
+        report_index=None,  # no memory of past reports, so every eval run starts from the same state
     )
     service = AnalysisService(graph)
     judge = ChatOpenAI(model=settings.critic_model, temperature=0) if args.judge else None

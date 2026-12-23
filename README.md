@@ -25,12 +25,13 @@ graph LR
     V -->|invalid| E([end])
     V --> R[research agent]
     V --> T[technical agent]
-    R --> W[writer]
-    T --> W
+    R --> RC[recall related past reports]
+    T --> RC
+    RC --> W[writer]
     W --> C[critic]
     C -->|revise, max 3| W
     C -->|approved and output check passes| A{human approval}
-    A -->|approve| M[save to memory]
+    A -->|approve| M[save to memory + index for recall]
     A -->|reject| E
     M -->|trading off| E
     M -->|trading on| P[plan order + pre-trade checks]
@@ -46,15 +47,16 @@ graph LR
 | **Validate** | Rejects anything that isn't a valid ticker before any tokens are spent |
 | **Research agent** | Fetches price data, recent news, and past reports for the ticker (ReAct tool loop) |
 | **Technical agent** | Computes RSI, MACD, SMA-20 and 20-day Bollinger Bands (ReAct tool loop) |
+| **Recall** | Finds this customer's related approved reports in a Chroma vector index and passes short excerpts to the writer as background ([RAG](#memory-of-past-reports-rag)). Skipped when RAG is off; if the index fails, the run goes on without it |
 | **Writer** | Combines both into a report with a Buy/Hold/Sell call, using only the data provided |
 | **Critic** | Checks recency, grounding, and clarity; approves or sends feedback, up to 3 revisions |
 | **Approval** | Pauses the run until a person approves or rejects the report |
-| **Memory** | Saves the approved report per ticker, so the next run has historical context |
+| **Memory** | Saves the approved report per ticker, and adds it to the vector index so later runs for the same customer can recall it. Only approved reports are saved or indexed |
 | **Plan order** *(optional)* | Plain code turns Buy/Sell into a limit order sized to the customer's limits (Hold: no order) and runs pre-trade checks |
 | **Order approval** | Pauses until the customer approves this exact order (always required in live mode) |
 | **Place order** | Checks again with fresh prices, then places the order through the broker and records it |
 
-Research and technical analysis run **in parallel**, since neither depends on the other; the writer waits for both.
+Research and technical analysis run **in parallel**, since neither depends on the other; recall waits for both, then the writer starts. Revisions loop back to the writer without searching again.
 
 ## Production layers
 
@@ -69,6 +71,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Serving** | REST API with an approval workflow; Streamlit UI with Approve/Reject | `server/api.py`, `playground.py` |
 | **Security** | API keys mapped to customers, so each customer only sees its own runs and context; admin-only audit and metrics; per-customer rate limit (token bucket); `Idempotency-Key` so a retried request never starts a second paid run | `server/security.py`, `server/api.py`, `core/store.py` |
 | **Versioned skills** | Every prompt is a registered, versioned skill (e.g. `writer@1.1.0`); runs record the versions they used; pin an old version to roll back without a code change | `agents/skills.py`, `GET /skills` |
+| **Memory of past reports (RAG)** | Approved reports chunked, embedded (OpenAI `text-embedding-3-small`) and stored in Chroma; a recall step finds the customer's related past reports (cosine distance, relevance threshold) for the writer. Searches are limited to one customer; only approved reports are indexed; failures never stop a run | `agents/report_index.py`, `agents/graph.py` |
 | **Customer context** | Validated per-customer profile (risk tolerance, time horizon, notes), loaded once per run and read by the writer and critic | `agents/context.py`, `/customers/{id}/context` |
 | **Persistence** | SQLite checkpointer, so a run paused for approval survives a restart; a run store records every run's status, trace ID, cost and latency | `core/store.py` |
 | **Async processing** | `?async_mode=true` returns `202` right away and runs the analysis on a worker thread; crashed runs are recorded as `failed`, never lost | `server/service.py` |
@@ -77,7 +80,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
 | **Client portfolio review** | Advisory only: concentration (largest position, top 3, HHI, effective holdings), diversification (average correlation, volatility), 1-day 95% VaR/ES against limits for the client's risk tolerance, rebalancing suggestions with reasons, and a plain-English client summary (template by default; an optional LLM rewrite must pass number and ticker grounding checks). Never creates an order | `risk/portfolio_review.py`, `agents/portfolio_summary.py`, `POST /customers/{id}/portfolio-review` |
 | **MCP server** | Lets Claude Desktop or Claude Code use the system as tools: start analyses, read reports and orders, calculate portfolio risk, review a client's portfolio. A thin client over the REST API, so auth, tenant isolation and rate limits still apply; deliberately no tool can approve or place anything | `mcp_server/server.py`, [docs/MCP.md](docs/MCP.md) |
-| **Delivery** | 217 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Delivery** | 242 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -88,6 +91,7 @@ agents/               The AI side
   skills.py           Versioned skill registry (every prompt lives here)
   guardrails.py       Input, untrusted-content and output checks
   context.py          Per-customer context store
+  report_index.py     Chroma index of approved reports, searched per customer (RAG memory)
   portfolio_summary.py  Client summary of a portfolio review, with an optional grounded LLM rewrite
 trading/
   orders.py           Brokers (fake, Alpaca paper/live), order planning, pre-trade checks, order store
@@ -126,7 +130,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 217 tests, no API key or broker needed
+pytest -v                             # 242 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs
@@ -208,6 +212,23 @@ Or over the API: `GET /risk/var?tickers=SPY,AAPL,MSFT&confidence=0.99&horizon=10
 The normal-based methods put the 95% VaR a little higher than history does. They understate the tail, though: historical 99% VaR and every historical ES are larger, the signature of fat tails. Backtest over the last 250 days: at 95%, **16 exceptions against 12.5 expected** (6.4%), Kupiec p-value 0.33; at 99%, **3 against 2.5** (1.2%), p-value 0.76. Neither is rejected. Numbers change as new prices arrive.
 
 The technical agent also has a `Risk_Metrics_Calculator` tool (1-day 95% historical VaR and ES on a $10,000 position), and the writer adds a two- or three-sentence "Risk" section when those figures are present (`technical@1.1.0`, `writer@1.2.0`).
+
+## Memory of past reports (RAG)
+
+The writer can draw on what was said before. **Retrieval-augmented generation (RAG)** here means: before the writer drafts a report, the system *retrieves* this customer's related approved reports and adds short excerpts to the writer's prompt.
+
+1. **Indexing, after approval only.** When a person approves a report, the memory step splits it into chunks of about 1,000 characters (without the title and disclaimer, which every report shares), turns each chunk into an embedding with OpenAI's `text-embedding-3-small`, and stores the chunks in a [Chroma](https://www.trychroma.com) vector database with the ticker, customer, run ID and date. A draft waiting for approval, or a rejected one, is never indexed.
+2. **Recall, before the writer.** After research and technical analysis, the recall step searches the index with the ticker and the new research and technical summaries. It looks only at **this customer's** reports, keeps only hits within a cosine distance of 0.75 (closer is more similar), and passes the best excerpt from up to 3 past reports to the writer as "Past approved reports for this customer".
+3. **Background, not facts.** The writer is told to take figures from the current data and to use past reports only to explain what has changed, so old numbers don't reappear as new ones. `GET /reports/{run_id}` shows which past reports the writer saw, and the audit log records `related_reports_recalled`, `report_indexed` and `report_index_failed`.
+
+If the index can't be opened or a search fails, the run carries on without past reports; if indexing fails, the report is still saved. With `RAG_ENABLED=false` the workflow behaves exactly as before. Evaluation runs keep memory off so their results stay comparable.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `RAG_ENABLED` | `true` | Index approved reports and recall them for the writer |
+| `VECTOR_DIR` | `report_index` | Where Chroma keeps the index (git-ignored) |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI model used for embeddings (uses `OPENAI_API_KEY`) |
+| `RAG_TOP_K` | `3` | Most related reports given to the writer |
 
 ## Client portfolio review
 

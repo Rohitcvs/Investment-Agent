@@ -14,6 +14,7 @@ from langchain_openai import ChatOpenAI
 
 from agents.context import CustomerContextStore
 from agents.graph import build_graph
+from agents.report_index import ReportIndex
 from core.audit import AuditLog
 from core.settings import settings
 from core.store import RunStore, sqlite_checkpointer
@@ -34,6 +35,7 @@ def get_service() -> AnalysisService:
         audit=AuditLog(settings.audit_file),
         context_store=CustomerContextStore(settings.database_file),
         checkpointer=sqlite_checkpointer(settings.database_file),
+        report_index=ReportIndex.from_settings(),  # memory of approved reports; None when RAG_ENABLED=false
     )
     return AnalysisService(graph, runs=RunStore(settings.database_file))
 

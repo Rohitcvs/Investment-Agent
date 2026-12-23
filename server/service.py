@@ -144,6 +144,7 @@ class AnalysisService:
             "report": state.get("final_report"),
             "research_data": state.get("research_data"),
             "technical_analysis": state.get("technical_analysis"),
+            "related_reports": state.get("related_reports"),
             "revisions": state.get("revision_number", 0),
             "approval": state.get("approval"),
             "warnings": state.get("warnings", []),
