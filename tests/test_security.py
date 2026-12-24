@@ -25,7 +25,7 @@ def secured_client(make_graph, writer_replies, rate_limit=0):
 # --- Authentication and tenant isolation -------------------------------------
 
 def test_requests_without_a_valid_key_are_rejected(make_graph):
-    client, models = secured_client(make_graph, ["Draft: Buy."])
+    client, models = secured_client(make_graph, ["Draft: Buy.\nRecommendation: BUY"])
     assert client.post("/reports", json={"ticker": "AAPL"}).status_code == 401
     assert client.post("/reports", json={"ticker": "AAPL"}, headers={"X-API-Key": "wrong"}).status_code == 401
     assert models["writer"].prompts == []                      # no tokens spent on unauthenticated calls
@@ -34,7 +34,7 @@ def test_requests_without_a_valid_key_are_rejected(make_graph):
 
 
 def test_customers_only_see_their_own_runs(make_graph):
-    client, _ = secured_client(make_graph, ["Draft: Buy."])
+    client, _ = secured_client(make_graph, ["Draft: Buy.\nRecommendation: BUY"])
     # The key decides the customer: naming another customer in the body doesn't work.
     run = client.post("/reports", json={"ticker": "AAPL", "customer_id": "globex"}, headers=ACME).json()
     assert run["customer_id"] == "acme"
@@ -70,7 +70,7 @@ def test_auth_is_off_when_no_keys_are_configured():
 # --- Rate limiting -----------------------------------------------------------
 
 def test_rate_limit_returns_429_with_retry_after(make_graph):
-    client, _ = secured_client(make_graph, ["Draft: Buy."], rate_limit=1)
+    client, _ = secured_client(make_graph, ["Draft: Buy.\nRecommendation: BUY"], rate_limit=1)
     assert client.post("/reports", json={"ticker": "AAPL"}, headers=ACME).status_code == 200
     limited = client.post("/reports", json={"ticker": "AAPL"}, headers=ACME)
     assert limited.status_code == 429 and int(limited.headers["Retry-After"]) >= 1
@@ -90,7 +90,7 @@ def test_token_bucket_is_per_customer_and_refills():
 # --- Idempotency -------------------------------------------------------------
 
 def test_retry_with_same_idempotency_key_returns_the_same_run(make_graph):
-    client, models = secured_client(make_graph, ["Draft: Buy."])
+    client, models = secured_client(make_graph, ["Draft: Buy.\nRecommendation: BUY"])
     headers = {**ACME, "Idempotency-Key": "req-123"}
     first = client.post("/reports", json={"ticker": "AAPL"}, headers=headers).json()
     retry = client.post("/reports", json={"ticker": "AAPL"}, headers=headers).json()
@@ -138,17 +138,17 @@ def test_research_skill_treats_web_results_as_data():
 # --- Output checks -----------------------------------------------------------
 
 def test_check_report_requires_a_recommendation():
-    assert check_report("Strong quarter. Recommendation: Hold.") == []
+    assert check_report("Strong quarter.\nRecommendation: HOLD") == []
     assert check_report("Strong quarter, nothing more.") != []
     assert check_report("") != []
 
 
 def test_critic_approval_cannot_skip_the_output_check(make_graph):
     # The critic says APPROVED, but the first draft has no recommendation: code sends it back.
-    graph, models, _, audit = make_graph(["APPROVED", "APPROVED"], ["Strong quarter.", "Strong quarter. Hold."])
+    graph, models, _, audit = make_graph(["APPROVED", "APPROVED"], ["Strong quarter.", "Strong quarter.\nRecommendation: HOLD"])
     result = graph.invoke(initial_state("AAPL"), CONFIG)
 
-    assert "Hold" in result["final_report"] and result["revision_number"] == 1
+    assert "Recommendation: HOLD" in result["final_report"] and result["revision_number"] == 1
     assert "Required fix" in models["writer"].prompts[1]
     assert "output_check_failed" in [e["event"] for e in audit.entries()]
 
@@ -158,7 +158,7 @@ def test_open_issues_are_shown_to_the_reviewer_at_the_revision_cap(make_graph):
     run = AnalysisService(graph).start("AAPL")
 
     assert run["status"] == "awaiting_approval"
-    assert run["warnings"] == ["The report has no clear Buy, Hold or Sell recommendation."]
+    assert run["warnings"] == [check_report("Draft 4")[0]]
 
 
 # --- Least privilege ---------------------------------------------------------

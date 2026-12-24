@@ -14,7 +14,7 @@ from tests.test_api import _fake_price_loader
 
 
 def make_mcp(make_graph, api_key="key-acme", graph_options=None, customer_id="acme", **app_options):
-    graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy."] * 3, require_approval=True,
+    graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy.\nRecommendation: BUY"] * 3, require_approval=True,
                                     **(graph_options or {}))
     auth = ApiKeyAuth({"key-acme": "acme", "key-globex": "globex"}, {"key-admin"})
     app_options.setdefault("rate_limiter", RateLimiter(0))  # 0 = no limit

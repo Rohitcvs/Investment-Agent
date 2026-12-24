@@ -23,7 +23,7 @@ BODY = {
 @pytest.fixture
 def setup(make_graph):
     def _make(rate_limiter=None, review_service=None, price_loader=None):
-        graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Buy."])
+        graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Buy.\nRecommendation: BUY"])
         calls = []
         trading_store = TradingStore()
         app = create_app(AnalysisService(graph), audit,

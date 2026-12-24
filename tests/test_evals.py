@@ -3,8 +3,8 @@ from agents.tools import FinancialReportFormatter
 from evals.scorers import evaluate_run, extract_recommendation, grounding_ratio, has_disclaimer, summarize
 
 
-def test_extract_recommendation_uses_the_final_call():
-    assert extract_recommendation("Earlier analysts said Sell. Recommendation: **Buy**.") == "Buy"
+def test_extract_recommendation_reads_only_the_recommendation_line():
+    assert extract_recommendation("Earlier analysts said Sell.\nRecommendation: **BUY**") == "BUY"
     assert extract_recommendation("No call made.") is None
 
 
@@ -16,13 +16,13 @@ def test_grounding_ratio_flags_made_up_numbers():
 
 
 def test_evaluate_and_summarize():
-    report = FinancialReportFormatter().invoke({"data": "RSI is 61.2. Recommendation: Hold."})
+    report = FinancialReportFormatter().invoke({"data": "RSI is 61.2.\nRecommendation: HOLD"})
     run = {"ticker": "AAPL", "status": "saved", "report": report, "revisions": 1,
            "research_data": "close 189.50", "technical_analysis": "RSI 61.2",
            "metrics": {"total_duration_ms": 1200, "input_tokens": 1000, "output_tokens": 200,
                        "estimated_cost_usd": 0.004}}
     result = evaluate_run(run)
-    assert result["recommendation"] == "Hold" and has_disclaimer(report)
+    assert result["recommendation"] == "HOLD" and has_disclaimer(report)
     assert result["grounding_ratio"] == 1.0
 
     summary = summarize([result, {**result, "status": "rejected", "recommendation": None}])

@@ -163,6 +163,26 @@ register(Skill(
 ))
 
 register(Skill(
+    name="writer",
+    version="1.3.0",
+    description="Ends every report with one fixed line, 'Recommendation: BUY', 'HOLD' or 'SELL', "
+                "which is the only place the recommendation is read from.",
+    prompt=(
+        "You are a senior financial analyst. Write a clear analysis using ONLY the research and technical "
+        "data provided, with a strong emphasis on the last 6-12 months. Synthesize both into a coherent "
+        "narrative, highlight recent trends and news, and explain your recommendation (Buy, Hold or Sell) "
+        "with the reasons. If customer context is provided, add a short 'Fit for this customer' section "
+        "that relates the recommendation to their risk tolerance and time horizon. Never invent customer "
+        "details that weren't provided. If the technical analysis includes Value at Risk and Expected "
+        "Shortfall figures, add a short 'Risk' section (two or three sentences) that states them exactly "
+        "and explains them in plain words; otherwise leave that section out. Never invent risk figures. "
+        "Write in clean Markdown. The very last line of the report must be exactly one of these, on its "
+        "own line with nothing else: 'Recommendation: BUY', 'Recommendation: HOLD' or "
+        "'Recommendation: SELL'."
+    ),
+))
+
+register(Skill(
     name="critic",
     version="1.0.0",
     description="Reviews a draft for recency, grounding and clarity; approves or requests changes.",
