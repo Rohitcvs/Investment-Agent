@@ -324,6 +324,12 @@ def build_graph(
         run_id = state.get("run_id") or ""
         profile = trading_store.get_profile(customer_id)
         recommendation = extract_recommendation(state.get("final_report"))
+        if recommendation is None:
+            # Never guess an order side: without one clear "Recommendation: ..." line there is no order.
+            reason = "No order: the report has no single 'Recommendation: BUY/HOLD/SELL' line."
+            log_event("order_refused", ticker=state["ticker"], customer_id=customer_id, reason=reason)
+            audit.record("order_skipped", ticker=state["ticker"], customer_id=customer_id, reason=reason)
+            return {"order": {"status": "no_order", "reason": reason}, "log": [f"plan_order: {reason}"]}
         try:
             broker = get_broker(customer_id)
             price = broker.latest_price(state["ticker"])

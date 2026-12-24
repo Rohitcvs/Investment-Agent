@@ -48,7 +48,7 @@ graph LR
 | **Research agent** | Fetches price data, recent news, and past reports for the ticker (ReAct tool loop) |
 | **Technical agent** | Computes RSI, MACD, SMA-20 and 20-day Bollinger Bands (ReAct tool loop) |
 | **Recall** | Finds this customer's related approved reports in a Chroma vector index and passes short excerpts to the writer as background ([RAG](#memory-of-past-reports-rag)). Skipped when RAG is off; if the index fails, the run goes on without it |
-| **Writer** | Combines both into a report with a Buy/Hold/Sell call, using only the data provided |
+| **Writer** | Combines both into a report, using only the data provided, that ends with one fixed line: `Recommendation: BUY`, `HOLD` or `SELL`. Only that line is read; with no single clear line, the report is sent back and no order is ever planned |
 | **Critic** | Checks recency, grounding, and clarity; approves or sends feedback, up to 3 revisions |
 | **Approval** | Pauses the run until a person approves or rejects the report |
 | **Memory** | Saves the approved report per ticker, and adds it to the vector index so later runs for the same customer can recall it. Only approved reports are saved or indexed |
@@ -80,7 +80,7 @@ Research and technical analysis run **in parallel**, since neither depends on th
 | **Risk analytics** | Value at Risk three ways (historical, parametric, Monte Carlo) and Expected Shortfall for any weighted portfolio; rolling VaR backtest with Kupiec's test; Black-Scholes price and greeks; a 1-day 95% VaR/ES tool for the technical agent, which adds a short "Risk" section to reports | `risk/`, `agents/tools.py`, `GET /risk/var` |
 | **Client portfolio review** | Advisory only: concentration (largest position, top 3, HHI, effective holdings), diversification (average correlation, volatility), 1-day 95% VaR/ES against limits for the client's risk tolerance, rebalancing suggestions with reasons, and a plain-English client summary (template by default; an optional LLM rewrite must pass number and ticker grounding checks). Never creates an order | `risk/portfolio_review.py`, `agents/portfolio_summary.py`, `POST /customers/{id}/portfolio-review` |
 | **MCP server** | Lets Claude Desktop or Claude Code use the system as tools: start analyses, read reports and orders, calculate portfolio risk, review a client's portfolio. A thin client over the REST API, so auth, tenant isolation and rate limits still apply; deliberately no tool can approve or place anything | `mcp_server/server.py`, [docs/MCP.md](docs/MCP.md) |
-| **Delivery** | 242 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
+| **Delivery** | 251 tests with scripted fake models (no API keys needed); CI runs lint, tests and a Docker build on every PR; Dependabot keeps dependencies current; non-root Docker image with a health check | `tests/`, `.github/`, `Dockerfile` |
 
 ## Project structure
 
@@ -130,7 +130,7 @@ pyproject.toml        pytest and ruff settings
 pip install -r requirements-dev.txt   # app plus test and lint tools (requirements.txt alone for production)
 cp .env.example .env                  # then add your OPENAI_API_KEY
 
-pytest -v                             # 242 tests, no API key or broker needed
+pytest -v                             # 251 tests, no API key or broker needed
 ruff check .                          # lint (the same check CI runs)
 streamlit run playground.py           # UI with Approve/Reject
 uvicorn server.api:app --reload       # REST API, docs at http://127.0.0.1:8000/docs

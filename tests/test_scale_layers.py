@@ -19,7 +19,7 @@ CONFIG = {"configurable": {"thread_id": "test"}}
 # --- Versioned skills ---------------------------------------------------------
 
 def test_registry_returns_latest_version_unless_pinned():
-    assert get_skill("writer", pins={}).version == "1.2.0"
+    assert get_skill("writer", pins={}).version == "1.3.0"
     assert get_skill("writer", pins={"writer": "1.0.0"}).version == "1.0.0"   # rollback by pinning
     assert get_skill("writer", version="1.0.0", pins={}).version == "1.0.0"
     with pytest.raises(KeyError):
@@ -30,7 +30,7 @@ def test_registry_returns_latest_version_unless_pinned():
 
 
 def test_run_records_skill_versions_in_state_and_audit(make_graph):
-    graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Hold."], skill_versions={"writer": "1.0.0"})
+    graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Hold.\nRecommendation: HOLD"], skill_versions={"writer": "1.0.0"})
     result = graph.invoke(initial_state("AAPL"), CONFIG)
 
     assert result["skills"]["writer"] == "1.0.0"
@@ -52,7 +52,7 @@ def test_context_is_validated():
 def test_writer_and_critic_see_the_customers_context(make_graph):
     store = CustomerContextStore()
     store.set("acme", {"risk_tolerance": "low", "time_horizon": "long"})
-    graph, models, _, _ = make_graph(["APPROVED"], ["Draft: Hold."], context_store=store)
+    graph, models, _, _ = make_graph(["APPROVED"], ["Draft: Hold.\nRecommendation: HOLD"], context_store=store)
     result = graph.invoke(initial_state("AAPL", customer_id="acme"), CONFIG)
 
     assert result["customer_context"] == {"risk_tolerance": "low", "time_horizon": "long"}
@@ -64,7 +64,7 @@ def test_writer_and_critic_see_the_customers_context(make_graph):
 
 def test_paused_run_survives_a_restart(make_graph, tmp_path):
     db = str(tmp_path / "agent.db")
-    graph, _, memory, audit = make_graph(["APPROVED"], ["Draft: Buy."], require_approval=True,
+    graph, _, memory, audit = make_graph(["APPROVED"], ["Draft: Buy.\nRecommendation: BUY"], require_approval=True,
                                          checkpointer=sqlite_checkpointer(db))
     run = AnalysisService(graph, runs=RunStore(db)).start("AAPL")
     assert run["status"] == "awaiting_approval"
@@ -80,7 +80,7 @@ def test_paused_run_survives_a_restart(make_graph, tmp_path):
 # --- Async processing and failure handling ------------------------------------
 
 def test_submit_returns_immediately_then_runs_in_the_background(make_graph):
-    graph, _, _, _ = make_graph(["APPROVED"], ["Draft: Buy."], require_approval=True)
+    graph, _, _, _ = make_graph(["APPROVED"], ["Draft: Buy.\nRecommendation: BUY"], require_approval=True)
     service = AnalysisService(graph)
 
     queued = service.submit("AAPL", customer_id="acme")
@@ -139,7 +139,7 @@ def test_gate_blocks_releases_that_miss_thresholds(tmp_path):
 
 def test_api_async_runs_context_skills_and_metrics(make_graph):
     store = CustomerContextStore()
-    graph, models, _, audit = make_graph(["APPROVED"], ["Draft: Hold."], require_approval=True,
+    graph, models, _, audit = make_graph(["APPROVED"], ["Draft: Hold.\nRecommendation: HOLD"], require_approval=True,
                                          context_store=store)
     service = AnalysisService(graph)
     client = TestClient(create_app(service, audit, store))

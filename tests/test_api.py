@@ -6,7 +6,7 @@ from server.service import AnalysisService
 
 
 def test_api_full_approval_flow(make_graph):
-    graph, _, _, audit = make_graph(["APPROVED"], ["Draft 1: Buy."], require_approval=True)
+    graph, _, _, audit = make_graph(["APPROVED"], ["Draft 1: Buy.\nRecommendation: BUY"], require_approval=True)
     client = TestClient(create_app(AnalysisService(graph), audit))
 
     assert client.get("/health").json()["status"] == "ok"
@@ -48,7 +48,7 @@ def _fake_price_loader(calls):
 def risk_client(make_graph, calls, rate_limiter=None):
     from server.security import ApiKeyAuth, RateLimiter
 
-    graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy."] * 3)
+    graph, _, _, audit = make_graph(["APPROVED"] * 3, ["Draft: Buy.\nRecommendation: BUY"] * 3)
     auth = ApiKeyAuth({"key-acme": "acme", "key-globex": "globex"}, {"key-admin"})
     return TestClient(create_app(AnalysisService(graph), audit, auth=auth, price_loader=_fake_price_loader(calls),
                                  rate_limiter=rate_limiter or RateLimiter(0)))

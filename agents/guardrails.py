@@ -78,15 +78,24 @@ def wrap_untrusted(text: str, source: str) -> str:
 
 # --- Output checks -----------------------------------------------------------
 
-_RECOMMENDATION = re.compile(r"\b(strong\s+)?(buy|hold|sell)\b", re.IGNORECASE)
+# The writer ends every report with exactly one of these lines. Only this line is read: free text
+# such as "a 'Buy' would be considered if..." in a Hold report must never be taken as the call.
+RECOMMENDATION_LINES = ("Recommendation: BUY", "Recommendation: HOLD", "Recommendation: SELL")
+_RECOMMENDATION_LINE = re.compile(r"^[\s*_]*recommendation[\s*_]*:[\s*_]*(buy|hold|sell)[\s*_.]*$",
+                                  re.IGNORECASE | re.MULTILINE)
 
 
 def extract_recommendation(report: str | None) -> str | None:
-    """The last Buy/Hold/Sell mentioned, since reports end with the recommendation."""
+    """
+    "BUY", "HOLD" or "SELL" from the report's "Recommendation: ..." line.
+
+    Returns None if there is no such line, or if the report has lines that disagree, so a caller
+    such as the trading step never has to guess.
+    """
     if not report:
         return None
-    matches = _RECOMMENDATION.findall(report)
-    return matches[-1][1].capitalize() if matches else None
+    calls = {m.upper() for m in _RECOMMENDATION_LINE.findall(report)}
+    return calls.pop() if len(calls) == 1 else None
 
 
 def check_report(report: str | None) -> list[str]:
@@ -95,7 +104,8 @@ def check_report(report: str | None) -> list[str]:
     if not report or not report.strip():
         issues.append("The report is empty.")
     elif extract_recommendation(report) is None:
-        issues.append("The report has no clear Buy, Hold or Sell recommendation.")
+        issues.append("The report must end with exactly one recommendation line: "
+                      + ", ".join(f"'{line}'" for line in RECOMMENDATION_LINES) + ".")
     return issues
 
 

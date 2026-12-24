@@ -251,6 +251,6 @@ def test_technical_and_writer_skills_ask_for_a_risk_section():
     from agents.skills import get_skill
 
     technical, writer = get_skill("technical", pins={}), get_skill("writer", pins={})
-    assert (technical.version, writer.version) == ("1.1.0", "1.2.0")
+    assert (technical.version, writer.version) == ("1.1.0", "1.3.0")
     assert "Value at Risk" in technical.prompt and "'Risk' section" in writer.prompt
     assert "Never invent risk figures" in writer.prompt

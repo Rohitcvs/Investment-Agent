@@ -11,7 +11,7 @@ PAPER = TradingConfig(enabled=True, mode="paper")
 PROFILE = CustomerTradingProfile(enabled=True, max_order_usd=500, max_position_pct=0.10, max_daily_usd=1000)
 
 
-def setup(make_graph, report="Strong quarter. Recommendation: Buy.", config=PAPER, profile=PROFILE, **broker_kwargs):
+def setup(make_graph, report="Strong quarter.\nRecommendation: BUY", config=PAPER, profile=PROFILE, **broker_kwargs):
     store = TradingStore()
     store.set_profile("acme", profile, config)
     broker = FakeBroker(prices={"AAPL": 100.0}, cash=10_000, **broker_kwargs)
@@ -65,7 +65,7 @@ def test_checks_run_again_right_before_placing(make_graph):
 
 
 def test_hold_report_gives_no_order(make_graph):
-    graph, broker, _, audit = setup(make_graph, report="Mixed signals. Recommendation: Hold.")
+    graph, broker, _, audit = setup(make_graph, report="Mixed signals.\nRecommendation: HOLD")
     result = graph.invoke(initial_state("AAPL", "acme"), CONFIG)
     assert result["order"]["status"] == "no_order" and broker.calls == []
     assert "order_skipped" in events(audit)

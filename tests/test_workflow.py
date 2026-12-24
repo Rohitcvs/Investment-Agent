@@ -10,7 +10,7 @@ CONFIG = {"configurable": {"thread_id": "test"}}
 
 
 def test_agents_see_tool_results_and_writer_gets_real_data(make_graph):
-    graph, models, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold AAPL."])
+    graph, models, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold AAPL.\nRecommendation: HOLD"])
     result = graph.invoke(initial_state("aapl"), CONFIG)
 
     assert "RSI_14=61.2" in models["technical"].prompts[1]   # the agent read its tool's output
@@ -18,26 +18,26 @@ def test_agents_see_tool_results_and_writer_gets_real_data(make_graph):
     assert "strong iPhone sales news" in writer_prompt         # writer got real summaries,
     assert "RSI 61.2 shows moderate momentum" in writer_prompt
     assert "tool_calls" not in writer_prompt                   # not tool-call requests
-    assert "Draft 1: Hold AAPL." in result["final_report"]
+    assert "Draft 1: Hold AAPL.\nRecommendation: HOLD" in result["final_report"]
 
 
 def test_final_report_is_saved_to_memory(make_graph):
-    graph, _, memory, _ = make_graph(["APPROVED"], ["Draft 1: Buy."])
+    graph, _, memory, _ = make_graph(["APPROVED"], ["Draft 1: Buy.\nRecommendation: BUY"])
     result = graph.invoke(initial_state("AAPL"), CONFIG)
 
     saved = json.loads(Path(memory.file_path).read_text())
-    assert "Draft 1: Buy." in saved["AAPL"][0]
+    assert "Draft 1: Buy.\nRecommendation: BUY" in saved["AAPL"][0]
     assert result["status"] == "saved"
 
 
 def test_critic_feedback_reaches_writer_with_previous_draft(make_graph):
     graph, models, _, _ = make_graph(["Mention the RSI value.", "APPROVED"],
-                                     ["Draft 1: Hold.", "Draft 2: Hold, RSI is 61."])
+                                     ["Draft 1: Hold.\nRecommendation: HOLD", "Draft 2: Hold, RSI is 61.\nRecommendation: HOLD"])
     result = graph.invoke(initial_state("AAPL"), CONFIG)
 
     revision_prompt = models["writer"].prompts[1]
     assert "Mention the RSI value." in revision_prompt
-    assert "Draft 1: Hold." in revision_prompt                 # revises instead of starting over
+    assert "Draft 1: Hold.\nRecommendation: HOLD" in revision_prompt                 # revises instead of starting over
     assert "Draft 2" in result["final_report"]
     assert result["revision_number"] == 1
 
@@ -52,7 +52,7 @@ def test_revision_loop_stops_after_max_revisions(make_graph):
 
 
 def test_research_and_technical_run_in_parallel_before_writer(make_graph):
-    graph, _, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold."])
+    graph, _, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold.\nRecommendation: HOLD"])
     steps = [list(u)[0] for u in graph.stream(initial_state("AAPL"), CONFIG, stream_mode="updates")]
 
     assert steps[0] == "validate"
@@ -61,7 +61,7 @@ def test_research_and_technical_run_in_parallel_before_writer(make_graph):
 
 
 def test_approved_must_be_the_verdict_not_just_a_word(make_graph):
-    graph, _, _, _ = make_graph(["This is not approved yet: add dates.", "APPROVED"], ["Draft 1: Hold.", "Draft 2: Hold."])
+    graph, _, _, _ = make_graph(["This is not approved yet: add dates.", "APPROVED"], ["Draft 1: Hold.\nRecommendation: HOLD", "Draft 2: Hold.\nRecommendation: HOLD"])
     result = graph.invoke(initial_state("AAPL"), CONFIG)
     assert "Draft 2" in result["final_report"]
 
@@ -74,7 +74,7 @@ def test_formatter_escapes_dollar_signs_once():
 
 def test_formatter_is_idempotent():
     # Formatting an already formatted report must not add a second title or disclaimer.
-    once = FinancialReportFormatter().invoke({"data": "AAPL looks fine at $100. Recommendation: Hold."})
+    once = FinancialReportFormatter().invoke({"data": "AAPL looks fine at $100.\nRecommendation: HOLD"})
     twice = FinancialReportFormatter().invoke({"data": once})
     assert twice == once
     assert once.count("# Financial Report") == 1
@@ -131,7 +131,7 @@ def test_concurrent_memory_saves_are_not_lost(tmp_path):
 
 # --- Memory of past reports (RAG) ----------------------------------------------------
 
-RAG_DRAFT = "Strong iPhone sales news and RSI 61.2 moderate momentum support AAPL. Recommendation: Buy."
+RAG_DRAFT = "Strong iPhone sales news and RSI 61.2 moderate momentum support AAPL.\nRecommendation: BUY"
 PAST_HEADER = "## Past approved reports for this customer"
 
 
@@ -142,7 +142,7 @@ def rag_index():
 
 
 def test_recall_is_off_without_an_index_and_the_writer_prompt_is_unchanged(make_graph):
-    graph, models, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold."])
+    graph, models, _, _ = make_graph(["APPROVED"], ["Draft 1: Hold.\nRecommendation: HOLD"])
     result = graph.invoke(initial_state("AAPL", "acme"), CONFIG)
     assert "recall: off" in result["log"] and result["related_reports"] is None
     assert PAST_HEADER not in models["writer"].prompts[0]
@@ -182,7 +182,7 @@ def test_the_next_run_for_the_same_customer_gets_the_related_report(make_graph):
     approved = service.decide(service.start("AAPL", "acme")["run_id"], approved=True)
     assert approved["status"] == "saved" and index.count() > 0
 
-    second, models, _, audit = make_graph(["APPROVED"], ["Draft 2: Hold."], report_index=index)
+    second, models, _, audit = make_graph(["APPROVED"], ["Draft 2: Hold.\nRecommendation: HOLD"], report_index=index)
     result = second.invoke(initial_state("AAPL", "acme", run_id="run-2"), {"configurable": {"thread_id": "next"}})
     prompt = models["writer"].prompts[0]
     assert PAST_HEADER in prompt and "AAPL, approved" in prompt and "Strong iPhone sales news" in prompt
@@ -195,7 +195,7 @@ def test_another_customer_does_not_get_the_report(make_graph):
     index = rag_index()
     index.add_report("acme-run", "AAPL", "acme", RAG_DRAFT)
 
-    graph, models, _, _ = make_graph(["APPROVED"], ["Draft: Hold."], report_index=index)
+    graph, models, _, _ = make_graph(["APPROVED"], ["Draft: Hold.\nRecommendation: HOLD"], report_index=index)
     result = graph.invoke(initial_state("AAPL", "globex", run_id="g-1"), CONFIG)
     assert PAST_HEADER not in models["writer"].prompts[0] and "Strong iPhone sales news" not in models["writer"].prompts[0]
     assert "recall: 0 related report(s)" in result["log"]
@@ -229,6 +229,6 @@ def test_the_api_shows_which_related_reports_the_writer_saw(make_graph):
 
     index = rag_index()
     index.add_report("old-run", "AAPL", "default", RAG_DRAFT)
-    graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Buy."], require_approval=True, report_index=index)
+    graph, _, _, audit = make_graph(["APPROVED"], ["Draft: Buy.\nRecommendation: BUY"], require_approval=True, report_index=index)
     run = TestClient(create_app(AnalysisService(graph), audit)).post("/reports", json={"ticker": "AAPL"}).json()
     assert run["status"] == "awaiting_approval" and run["related_reports"].startswith(PAST_HEADER)
